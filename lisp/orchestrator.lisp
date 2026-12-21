@@ -54,6 +54,24 @@
   (err (* (sb-alien:unsigned 8)))
   (err-size unsigned-long))
 
+(define-alien-routine ("gf5_run_buf" gf5-run-buf) int
+  (provider c-string)
+  (run-id c-string)
+  (run-dir c-string)
+  (request c-string)
+  (url c-string)
+  (model c-string)
+  (max-tokens int)
+  (temperature double)
+  (resume int)
+  (retries int)
+  (verbose int)
+  (out (* (sb-alien:unsigned 8)))
+  (out-size unsigned-long)
+  (out-len (* (sb-alien:unsigned 64)))
+  (err (* (sb-alien:unsigned 8)))
+  (err-size unsigned-long))
+
 ;; --- Registry helpers ------------------------------------------------------
 (defun agent-at (index)
   (list :index index
@@ -194,12 +212,12 @@
       (sb-alien:free-alien errbuf)
       (sb-alien:free-alien outlen))))
 
-(defun need-option-value (args flag)
-  (if args
-      (pop args)
-      (progn
-        (format *error-output* "gammafold5(lisp): ~A requires a value~%" flag)
-        (sb-ext:exit :code 2))))
+(defmacro take-option-value (list-var flag)
+  `(if ,list-var
+       (pop ,list-var)
+       (progn
+         (format *error-output* "gammafold5(lisp): ~A requires a value~%" ,flag)
+         (sb-ext:exit :code 2))))
 
 (defun parse-positive-int (s flag)
   (handler-case
@@ -238,13 +256,13 @@
                  ((string= a "--team") (setf team t))
                  ((string= a "--verbose") (setf verbose t))
                  ((string= a "--raw") (setf raw t))
-                 ((string= a "--agent") (setf agent (need-option-value rest a)))
-                 ((string= a "--url") (setf url (need-option-value rest a)))
-                 ((string= a "--model") (setf model (need-option-value rest a)))
+                 ((string= a "--agent") (setf agent (take-option-value rest a)))
+                 ((string= a "--url") (setf url (take-option-value rest a)))
+                 ((string= a "--model") (setf model (take-option-value rest a)))
                  ((string= a "--max-tokens")
-                  (setf max-tokens (parse-positive-int (need-option-value rest a) a)))
+                  (setf max-tokens (parse-positive-int (take-option-value rest a) a)))
                  ((string= a "--temperature")
-                  (setf temperature (parse-temperature (need-option-value rest a))))
+                  (setf temperature (parse-temperature (take-option-value rest a))))
                  (t
                   (format *error-output* "gammafold5(lisp): unknown option ~A~%" a)
                   (sb-ext:exit :code 2)))))
@@ -268,6 +286,106 @@
                          (char= (char text (1- (length text))) #\Newline))
               (terpri)))))))
 
+;; --- Staged native run via FFI (Phase 2) -----------------------------------
+(defun gf5-run (provider run-id run-dir request url model
+                max-tokens temperature resume retries verbose)
+  (let* ((out-size 1048576)
+         (err-size 1024)
+         (outbuf (sb-alien:make-alien (sb-alien:unsigned 8) out-size))
+         (errbuf (sb-alien:make-alien (sb-alien:unsigned 8) err-size))
+         (outlen (sb-alien:make-alien (sb-alien:unsigned 64) 1)))
+    (unwind-protect
+         (progn
+           (setf (sb-alien:deref outlen 0) 0)
+           (setf (sb-alien:deref errbuf 0) 0)
+           (let ((rc (gf5-run-buf provider run-id run-dir request url model
+                                  max-tokens temperature
+                                  (if resume 1 0) retries
+                                  (if verbose 1 0)
+                                  outbuf out-size outlen errbuf err-size)))
+             (if (/= rc 0)
+                 (values (alien-chars->utf8-string outbuf
+                                                   (sb-alien:deref outlen 0))
+                         (alien-cstr->string errbuf err-size))
+                 (values (alien-chars->utf8-string outbuf
+                                                   (sb-alien:deref outlen 0))
+                         nil))))
+      (sb-alien:free-alien outbuf)
+      (sb-alien:free-alien errbuf)
+      (sb-alien:free-alien outlen))))
+
+(defun parse-run-args (args)
+  (let ((provider "mock")
+        (run-dir (or (sb-ext:posix-getenv "GF5_RUN_DIR") "runs"))
+        (run-id nil)
+        (resume nil)
+        (verbose nil)
+        (url (or (sb-ext:posix-getenv "GF5_LLM_URL") "http://127.0.0.1:8080"))
+        (model (or (sb-ext:posix-getenv "GF5_LLM_MODEL") "gemma4-beast"))
+        (max-tokens 2048)
+        (temperature 0.2d0)
+        (retries 1)
+        (rest args))
+    (loop while (and rest
+                     (>= (length rest) 2)
+                     (string= "--" (subseq (first rest) 0 2)))
+          do (let ((a (pop rest)))
+               (cond
+                 ((string= a "--") (return))
+                 ((string= a "--provider")
+                  (setf provider (take-option-value rest a)))
+                 ((string= a "--run-dir")
+                  (setf run-dir (take-option-value rest a)))
+                 ((string= a "--run-id")
+                  (setf run-id (take-option-value rest a)))
+                 ((string= a "--resume") (setf resume t))
+                 ((string= a "--verbose") (setf verbose t))
+                 ((string= a "--url")
+                  (setf url (take-option-value rest a)))
+                 ((string= a "--model")
+                  (setf model (take-option-value rest a)))
+                 ((string= a "--max-tokens")
+                  (setf max-tokens (parse-positive-int (take-option-value rest a) a)))
+                 ((string= a "--retries")
+                  (let ((s (take-option-value rest a)))
+                    (handler-case
+                        (let ((v (parse-integer s)))
+                          (if (<= 0 v 8)
+                              (setf retries v)
+                              (error "range")))
+                      (error ()
+                        (format *error-output*
+                                "gammafold5(lisp): invalid --retries ~A (0..8)~%" s)
+                        (sb-ext:exit :code 2)))))
+                 ((string= a "--temperature")
+                  (setf temperature (parse-temperature (take-option-value rest a))))
+                 (t
+                  (format *error-output* "gammafold5(lisp): unknown option ~A~%" a)
+                  (sb-ext:exit :code 2)))))
+    (when (null rest)
+      (format *error-output* "gammafold5(lisp): run requires a request~%")
+      (sb-ext:exit :code 2))
+    (let ((request (join-args rest)))
+      (unless run-id
+        (setf run-id (format nil "run-~A" (hex64 (gf5-hash-prompt request)))))
+      (values provider run-id run-dir request url model
+              max-tokens temperature resume retries verbose))))
+
+(defun cmd-run (args)
+  (multiple-value-bind (provider run-id run-dir request url model
+                        max-tokens temperature resume retries verbose)
+      (parse-run-args args)
+    (multiple-value-bind (report err)
+        (gf5-run provider run-id run-dir request url model
+                 max-tokens temperature resume retries verbose)
+      (when (and report (> (length report) 0))
+        (write-string report))
+      (if err
+          (progn
+            (format *error-output* "gammafold5(lisp): run error: ~A~%" err)
+            (sb-ext:exit :code 1))
+          t))))
+
 ;; --- CLI -------------------------------------------------------------------
 (defun usage ()
   (format t "gammafold5(lisp) ~A — Common Lisp orchestrator over libgammafold.so~%~%" (gf5-version))
@@ -282,7 +400,11 @@
   (format t "  sbcl --script lisp/orchestrator.lisp team [--verbose]~%")
   (format t "  sbcl --script lisp/orchestrator.lisp ask [--team] [--verbose] [--raw]~%")
   (format t "                 [--agent ID] [--url URL] [--model M] [--max-tokens N]~%")
-  (format t "                 [--temperature T] <prompt...>~%"))
+  (format t "                 [--temperature T] <prompt...>~%")
+  (format t "  sbcl --script lisp/orchestrator.lisp run [--provider mock|llama]~%")
+  (format t "                 [--run-dir DIR] [--run-id ID] [--resume] [--retries N]~%")
+  (format t "                 [--url URL] [--model M] [--max-tokens N]~%")
+  (format t "                 [--temperature T] [--verbose] <request...>~%"))
 
 (defun parse-agent-flags (args)
   (let ((team nil)
@@ -370,6 +492,8 @@
        (cmd-team rest))
       ((string= cmd "ask")
        (cmd-ask rest))
+      ((string= cmd "run")
+       (cmd-run rest))
       ((string= cmd "selftest")
        (cmd-selftest))
       (t

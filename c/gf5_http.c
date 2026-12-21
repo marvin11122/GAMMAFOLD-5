@@ -3,7 +3,10 @@
 
 #include <errno.h>
 #include <ctype.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +14,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define GF5_MAX_HTTP_RESPONSE (16u * 1024u * 1024u)
@@ -389,12 +393,58 @@ static int parse_http_url(const char *url, http_target_t *target,
     return 0;
 }
 
-static int connect_target(const http_target_t *target, char *err, size_t err_size) {
+static long long monotonic_ms(void) {
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
+
+static int set_nonblocking(int fd, char *err, size_t err_size) {
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags < 0) {
+        set_err(err, err_size, "fcntl(F_GETFL) failed: %s", strerror(errno));
+        return -1;
+    }
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        set_err(err, err_size, "fcntl(F_SETFL, O_NONBLOCK) failed: %s",
+                strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int connect_timeout_ms(void) {
+    const char *env = getenv("GF5_LLM_CONNECT_TIMEOUT_MS");
+    long v;
+
+    if (!env || !*env) {
+        return 10000;
+    }
+    v = strtol(env, NULL, 10);
+    if (v < 100) {
+        v = 100;
+    }
+    if (v > 600000) {
+        v = 600000;
+    }
+    return (int)v;
+}
+
+static int connect_target(const http_target_t *target, char *err,
+                          size_t err_size) {
     struct addrinfo hints;
     struct addrinfo *res = NULL;
     struct addrinfo *rp;
     int fd = -1;
     int gai;
+    int timeout_ms = connect_timeout_ms();
+    long long deadline = monotonic_ms() + timeout_ms;
+    int last_errno = 0;
+    int timed_out = 0;
 
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -406,49 +456,143 @@ static int connect_target(const http_target_t *target, char *err, size_t err_siz
         return -1;
     }
     for (rp = res; rp != NULL; rp = rp->ai_next) {
+        int rc;
+        int soerr = 0;
+        socklen_t soerr_len = sizeof(soerr);
+
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) {
+            last_errno = errno;
             continue;
         }
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+        if (set_nonblocking(fd, err, err_size) != 0) {
+            last_errno = errno;
+            close(fd);
+            fd = -1;
+            continue;
+        }
+        rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+        if (rc == 0) {
             break;
+        }
+        if (errno == EINPROGRESS || errno == EINTR) {
+            for (;;) {
+                struct pollfd pfd;
+                long long rem = deadline - monotonic_ms();
+                int pr;
+
+                if (rem <= 0) {
+                    timed_out = 1;
+                    break;
+                }
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                pr = poll(&pfd, 1, (int)(rem > INT_MAX ? INT_MAX : rem));
+                if (pr < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    last_errno = errno;
+                    break;
+                }
+                if (pr == 0) {
+                    timed_out = 1;
+                    break;
+                }
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr,
+                               &soerr_len) != 0) {
+                    last_errno = errno;
+                    break;
+                }
+                if (soerr == 0) {
+                    rc = 0;
+                    break;
+                }
+                last_errno = soerr;
+                break;
+            }
+            if (rc == 0) {
+                break;
+            }
+        } else {
+            last_errno = errno;
         }
         close(fd);
         fd = -1;
+        if (timed_out) {
+            break;
+        }
     }
     freeaddrinfo(res);
     if (fd < 0) {
-        set_err(err, err_size, "cannot connect to %s:%s: %s",
-                target->host, target->port, strerror(errno));
+        if (timed_out) {
+            set_err(err, err_size, "connect to %s:%s timed out after %d ms",
+                    target->host, target->port, timeout_ms);
+        } else {
+            set_err(err, err_size, "cannot connect to %s:%s: %s",
+                    target->host, target->port,
+                    strerror(last_errno ? last_errno : errno));
+        }
     }
     return fd;
 }
 
-static void set_socket_timeout(int fd, int option, int seconds) {
-    struct timeval tv;
-    tv.tv_sec = seconds;
-    tv.tv_usec = 0;
-    (void)setsockopt(fd, SOL_SOCKET, option, &tv, sizeof(tv));
-}
-
-static int send_all(int fd, const char *data, size_t len,
-                    char *err, size_t err_size) {
+static int send_all_deadline(int fd, const char *data, size_t len,
+                             long long deadline_ms, char *err,
+                             size_t err_size) {
     size_t sent = 0;
 
     while (sent < len) {
         ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            set_err(err, err_size, "send failed: %s", strerror(errno));
-            return -1;
+
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
         }
         if (n == 0) {
             set_err(err, err_size, "send returned 0 bytes");
             return -1;
         }
-        sent += (size_t)n;
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            for (;;) {
+                struct pollfd pfd;
+                long long rem = deadline_ms - monotonic_ms();
+                int pr;
+
+                if (rem <= 0) {
+                    set_err(err, err_size, "send timed out");
+                    return -1;
+                }
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                pr = poll(&pfd, 1, (int)(rem > INT_MAX ? INT_MAX : rem));
+                if (pr < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    set_err(err, err_size, "poll during send failed: %s",
+                            strerror(errno));
+                    return -1;
+                }
+                if (pr == 0) {
+                    set_err(err, err_size, "send timed out");
+                    return -1;
+                }
+                if (pfd.revents & (POLLERR | POLLNVAL)) {
+                    set_err(err, err_size, "socket error while sending");
+                    return -1;
+                }
+                break;
+            }
+            continue;
+        }
+        set_err(err, err_size, "send failed: %s", strerror(errno));
+        return -1;
     }
     return 0;
 }
@@ -483,10 +627,26 @@ static void parse_headers(const char *headers, size_t header_len,
         } else if (line_len >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
             const char *v = p + 15;
             const char *line_end = p + line_len;
+            long long parsed = 0;
+            int digits = 0;
             while (v < line_end && (*v == ' ' || *v == '\t')) {
                 v++;
             }
-            *content_length_out = strtoll(v, NULL, 10);
+            while (v < line_end && *v >= '0' && *v <= '9') {
+                if (parsed <= (long long)GF5_MAX_HTTP_RESPONSE) {
+                    parsed = parsed * 10 + (*v - '0');
+                }
+                digits++;
+                v++;
+            }
+            while (v < line_end && (*v == ' ' || *v == '\t')) {
+                v++;
+            }
+            if (digits == 0 || v != line_end) {
+                *content_length_out = -2;
+            } else {
+                *content_length_out = parsed;
+            }
         } else if (line_len >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) {
             const char *v = p + 18;
             const char *line_end = p + line_len;
@@ -517,6 +677,9 @@ static int response_done(const bytebuf_t *buf) {
     header_len = (size_t)(sep - buf->data) + 4;
     parse_headers(buf->data, header_len, &status, &content_length, &chunked);
     (void)status;
+    if (content_length == -2) {
+        return 1;
+    }
     if (chunked) {
         if (buf->len >= header_len + 5) {
             const char *tail = buf->data + buf->len - 5;
@@ -534,6 +697,7 @@ static int response_done(const bytebuf_t *buf) {
 
 static int decode_chunked(const char *body, size_t len, bytebuf_t *out) {
     size_t pos = 0;
+    int terminated = 0;
 
     while (pos < len) {
         size_t line_end = pos;
@@ -574,6 +738,7 @@ static int decode_chunked(const char *body, size_t len, bytebuf_t *out) {
         }
         pos = line_end + 2;
         if (size == 0) {
+            terminated = 1;
             break;
         }
         if (size > (unsigned long long)(len - pos)) {
@@ -591,19 +756,29 @@ static int decode_chunked(const char *body, size_t len, bytebuf_t *out) {
             return -1;
         }
     }
-    return 0;
+    return terminated ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------------- */
 /* Public llama.cpp client                                                    */
 /* ------------------------------------------------------------------------- */
 
-char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
-                  const char *prompt, int team_mode, int verbose,
-                  int max_tokens, double temperature, int raw_json,
-                  char *err, size_t err_size) {
+static long response_timeout_sec(void) {
+    const char *timeout_env = getenv("GF5_LLM_TIMEOUT");
+    long timeout_sec = 300;
+
+    if (timeout_env && *timeout_env) {
+        long v = strtol(timeout_env, NULL, 10);
+        if (v > 0) {
+            timeout_sec = v > 3600 ? 3600 : v;
+        }
+    }
+    return timeout_sec;
+}
+
+static char *llm_post_json(const char *url, const char *body, size_t body_len,
+                           int raw_json, char *err, size_t err_size) {
     http_target_t target;
-    char *body = NULL;
     char *result = NULL;
     char req_headers[1024];
     bytebuf_t resp;
@@ -614,11 +789,10 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
     int status = 0;
     int chunked = 0;
     long long content_length = -1;
-    long timeout_sec = 300;
-    const char *timeout_env;
+    long timeout_sec = response_timeout_sec();
+    long long deadline;
     const char *sep;
     size_t header_len;
-    size_t body_len;
 
     if (err && err_size > 0) {
         err[0] = '\0';
@@ -630,35 +804,12 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
                        err, err_size) != 0) {
         return NULL;
     }
-    timeout_env = getenv("GF5_LLM_TIMEOUT");
-    if (timeout_env && *timeout_env) {
-        long v = strtol(timeout_env, NULL, 10);
-        if (v > 0) {
-            timeout_sec = v > 3600 ? 3600 : v;
-        }
-    }
-
-    body_len = gf5_format_chat_json(agent_id, prompt, team_mode, verbose,
-                                    model, max_tokens, temperature, NULL, 0);
-    if (body_len == 0) {
-        set_err(err, err_size, "cannot build chat request payload");
-        return NULL;
-    }
-    body = (char *)malloc(body_len + 1);
-    if (!body) {
-        set_err(err, err_size, "out of memory while building payload");
-        return NULL;
-    }
-    gf5_format_chat_json(agent_id, prompt, team_mode, verbose,
-                         model, max_tokens, temperature, body, body_len + 1);
 
     fd = connect_target(&target, err, err_size);
     if (fd < 0) {
-        free(body);
         return NULL;
     }
-    set_socket_timeout(fd, SO_SNDTIMEO, 30);
-    set_socket_timeout(fd, SO_RCVTIMEO, (int)timeout_sec);
+    deadline = monotonic_ms() + timeout_sec * 1000LL;
 
     header_n = snprintf(req_headers, sizeof(req_headers),
                         "POST %s HTTP/1.1\r\n"
@@ -673,8 +824,9 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
         set_err(err, err_size, "request headers too long");
         goto cleanup;
     }
-    if (send_all(fd, req_headers, (size_t)header_n, err, err_size) != 0 ||
-        send_all(fd, body, body_len, err, err_size) != 0) {
+    if (send_all_deadline(fd, req_headers, (size_t)header_n, deadline,
+                          err, err_size) != 0 ||
+        send_all_deadline(fd, body, body_len, deadline, err, err_size) != 0) {
         goto cleanup;
     }
 
@@ -693,13 +845,15 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
                 set_err(err, err_size, "out of memory while reading response");
                 goto cleanup;
             }
-            header_end = (const char *)memmem(resp.data, resp.len, "\\r\\n\\r\\n", 4);
+            header_end = (const char *)memmem(resp.data, resp.len,
+                                               "\r\n\r\n", 4);
             if (!header_end && resp.len > GF5_MAX_HTTP_HEADERS) {
                 set_err(err, err_size, "HTTP response headers exceed %u-byte limit",
                         (unsigned)GF5_MAX_HTTP_HEADERS);
                 goto cleanup;
             }
-            if (header_end && (size_t)(header_end - resp.data) + 4 > GF5_MAX_HTTP_HEADERS) {
+            if (header_end &&
+                (size_t)(header_end - resp.data) + 4 > GF5_MAX_HTTP_HEADERS) {
                 set_err(err, err_size, "HTTP response headers exceed %u-byte limit",
                         (unsigned)GF5_MAX_HTTP_HEADERS);
                 goto cleanup;
@@ -710,6 +864,40 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
         } else if (n == 0) {
             break;
         } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd;
+            long long rem = deadline - monotonic_ms();
+            int pr;
+
+            if (rem <= 0) {
+                set_err(err, err_size,
+                        "llama.cpp response timed out after %ld seconds",
+                        timeout_sec);
+                goto cleanup;
+            }
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            pr = poll(&pfd, 1, (int)(rem > INT_MAX ? INT_MAX : rem));
+            if (pr < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                set_err(err, err_size, "poll during recv failed: %s",
+                        strerror(errno));
+                goto cleanup;
+            }
+            if (pr == 0) {
+                set_err(err, err_size,
+                        "llama.cpp response timed out after %ld seconds",
+                        timeout_sec);
+                goto cleanup;
+            }
+            if (pfd.revents & POLLNVAL) {
+                set_err(err, err_size, "invalid socket while reading response");
+                goto cleanup;
+            }
             continue;
         } else {
             set_err(err, err_size, "recv from llama.cpp failed: %s",
@@ -732,6 +920,10 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
     }
     header_len = (size_t)(sep - resp.data) + 4;
     parse_headers(resp.data, header_len, &status, &content_length, &chunked);
+    if (content_length == -2) {
+        set_err(err, err_size, "invalid HTTP Content-Length");
+        goto cleanup;
+    }
     if (content_length > (long long)GF5_MAX_HTTP_RESPONSE) {
         set_err(err, err_size, "HTTP Content-Length exceeds %u-byte limit",
                 (unsigned)GF5_MAX_HTTP_RESPONSE);
@@ -752,7 +944,8 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
 
     if (!chunked && content_length >= 0 &&
         (unsigned long long)content_length != (unsigned long long)payload.len) {
-        set_err(err, err_size, "truncated HTTP response: expected %lld body bytes, received %zu",
+        set_err(err, err_size,
+                "truncated HTTP response: expected %lld body bytes, received %zu",
                 content_length, payload.len);
         goto cleanup;
     }
@@ -782,8 +975,65 @@ cleanup:
     if (payload_init) {
         bb_free(&payload);
     }
-    free(body);
     bb_free(&resp);
+    return result;
+}
+
+char *gf5_llm_ask_raw(const char *url, const char *model,
+                      const char *system_prompt, const char *user_prompt,
+                      int max_tokens, double temperature, int raw_json,
+                      char *err, size_t err_size) {
+    char *body;
+    char *result;
+    size_t body_len;
+
+    if (err && err_size > 0) {
+        err[0] = '\0';
+    }
+    body_len = gf5_format_chat_json_raw(system_prompt, user_prompt, model,
+                                        max_tokens, temperature, NULL, 0);
+    if (body_len == 0) {
+        set_err(err, err_size, "cannot build raw chat request payload");
+        return NULL;
+    }
+    body = (char *)malloc(body_len + 1);
+    if (!body) {
+        set_err(err, err_size, "out of memory while building payload");
+        return NULL;
+    }
+    gf5_format_chat_json_raw(system_prompt, user_prompt, model, max_tokens,
+                             temperature, body, body_len + 1);
+    result = llm_post_json(url, body, body_len, raw_json, err, err_size);
+    free(body);
+    return result;
+}
+
+char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
+                  const char *prompt, int team_mode, int verbose,
+                  int max_tokens, double temperature, int raw_json,
+                  char *err, size_t err_size) {
+    char *body;
+    char *result;
+    size_t body_len;
+
+    if (err && err_size > 0) {
+        err[0] = '\0';
+    }
+    body_len = gf5_format_chat_json(agent_id, prompt, team_mode, verbose,
+                                    model, max_tokens, temperature, NULL, 0);
+    if (body_len == 0) {
+        set_err(err, err_size, "cannot build chat request payload");
+        return NULL;
+    }
+    body = (char *)malloc(body_len + 1);
+    if (!body) {
+        set_err(err, err_size, "out of memory while building payload");
+        return NULL;
+    }
+    gf5_format_chat_json(agent_id, prompt, team_mode, verbose,
+                         model, max_tokens, temperature, body, body_len + 1);
+    result = llm_post_json(url, body, body_len, raw_json, err, err_size);
+    free(body);
     return result;
 }
 
