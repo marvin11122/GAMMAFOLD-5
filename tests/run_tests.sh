@@ -310,6 +310,39 @@ expect_last_stderr "different request error" "resume request does not match pers
 expect_rc "resume with different provider rejected" 1 "$BIN" run --provider llama --run-dir "$RUNROOT" --run-id ok1 --resume "$RUN_REQ"
 expect_last_stderr "different provider error" "resume provider llama does not match manifest mock"
 
+# Journal tampering must be rejected by the C resume path before it appends.
+JOURNAL_TAMPER="$TMPDIR_GF5/journal_tamper"
+for t in bad_json wrong_digest wrong_runid missing_start truncated; do
+    mkdir -p "$JOURNAL_TAMPER/$t"
+    cp -r "$RUNROOT/ok1" "$JOURNAL_TAMPER/$t/"
+done
+python3 - "$JOURNAL_TAMPER" <<'PY'
+import json
+import pathlib
+import sys
+base = pathlib.Path(sys.argv[1])
+p = base / "bad_json/ok1/journal.jsonl"
+p.write_text(p.read_text() + '{"event":\n', encoding="utf-8")
+p = base / "wrong_digest/ok1/journal.jsonl"
+rows = [json.loads(x) for x in p.read_text().splitlines()]
+next(x for x in rows if x["event"] == "stage_validated")["output_digest"] = "0x0000000000000000"
+p.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in rows), encoding="utf-8")
+p = base / "wrong_runid/ok1/journal.jsonl"
+rows = [json.loads(x) for x in p.read_text().splitlines()]
+rows[1]["run_id"] = "other-run"
+p.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in rows), encoding="utf-8")
+p = base / "missing_start/ok1/journal.jsonl"
+rows = [json.loads(x) for x in p.read_text().splitlines()]
+p.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in rows[1:]), encoding="utf-8")
+p = base / "truncated/ok1/journal.jsonl"
+p.write_text(p.read_text().rstrip("\n"), encoding="utf-8")
+PY
+for t in bad_json wrong_digest wrong_runid missing_start truncated; do
+    expect_rc "tampered journal $t rejected" 1 "$BIN" run --provider mock --run-dir "$JOURNAL_TAMPER/$t" --run-id ok1 --resume "$RUN_REQ"
+    expect_last_stderr "tampered journal $t error" "resume journal validation failed"
+done
+
+
 echo "== Common Lisp (SBCL + SB-ALIEN) =="
 
 if "${LISP[@]}" selftest | grep -q "selftest(lisp): all checks passed"; then
