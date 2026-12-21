@@ -2,6 +2,7 @@
 #include "team_ai.h"
 
 #include <errno.h>
+#include <ctype.h>
 #include <netdb.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -11,6 +12,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+
+#define GF5_MAX_HTTP_RESPONSE (16u * 1024u * 1024u)
+#define GF5_MAX_HTTP_HEADERS (64u * 1024u)
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -255,49 +259,133 @@ static char *extract_message_content(const char *body) {
 typedef struct {
     char host[256];
     char port[16];
+    char host_header[288];
+    char request_path[768];
 } http_target_t;
 
 static int parse_http_url(const char *url, http_target_t *target,
                           char *err, size_t err_size) {
-    const char *p;
-    const char *end;
-    const char *colon;
+    const char *authority;
+    const char *authority_end;
+    const char *path;
+    const char *host_start;
+    const char *host_end;
+    const char *port_start = NULL;
     size_t host_len;
-    size_t port_len;
+    size_t path_len = 0;
+    char *port_end = NULL;
+    long port_number = 80;
 
     if (!url || strncmp(url, "http://", 7) != 0) {
         set_err(err, err_size, "only http:// URLs are supported (default %s)",
                 GF5_DEFAULT_LLM_URL);
         return -1;
     }
-    p = url + 7;
-    end = strchr(p, '/');
-    if (!end) {
-        end = p + strlen(p);
-    }
-    if (end == p) {
-        set_err(err, err_size, "URL has no host: %s", url);
+    authority = url + 7;
+    path = strpbrk(authority, "/?#");
+    authority_end = path ? path : authority + strlen(authority);
+    if (authority == authority_end ||
+        memchr(authority, '@', (size_t)(authority_end - authority)) != NULL) {
+        set_err(err, err_size, "invalid URL authority: %s", url);
         return -1;
     }
-    colon = (const char *)memchr(p, ':', (size_t)(end - p));
-    host_len = colon ? (size_t)(colon - p) : (size_t)(end - p);
-    port_len = colon ? (size_t)(end - (colon + 1)) : 0;
-    if (host_len == 0 || host_len >= sizeof(target->host)) {
-        set_err(err, err_size, "invalid host in URL: %s", url);
+    if (path && *path != '/') {
+        set_err(err, err_size, "query strings and fragments are not valid base URLs");
         return -1;
     }
-    memcpy(target->host, p, host_len);
-    target->host[host_len] = '\0';
-    if (port_len > 0) {
-        if (port_len >= sizeof(target->port)) {
-            set_err(err, err_size, "invalid port in URL: %s", url);
+
+    if (*authority == '[') {
+        const char *close = (const char *)memchr(authority, ']', (size_t)(authority_end - authority));
+        if (!close) {
+            set_err(err, err_size, "unterminated IPv6 host in URL");
             return -1;
         }
-        memcpy(target->port, colon + 1, port_len);
-        target->port[port_len] = '\0';
+        host_start = authority + 1;
+        host_end = close;
+        if (close + 1 < authority_end) {
+            if (close[1] != ':') {
+                set_err(err, err_size, "invalid text after IPv6 host");
+                return -1;
+            }
+            port_start = close + 2;
+        }
     } else {
-        snprintf(target->port, sizeof(target->port), "80");
+        const char *colon = (const char *)memchr(authority, ':',
+                                                 (size_t)(authority_end - authority));
+        if (colon && memchr(colon + 1, ':', (size_t)(authority_end - colon - 1))) {
+            set_err(err, err_size, "IPv6 literals must use bracket notation");
+            return -1;
+        }
+        host_start = authority;
+        host_end = colon ? colon : authority_end;
+        if (colon) {
+            port_start = colon + 1;
+        }
     }
+
+    host_len = (size_t)(host_end - host_start);
+    if (host_len == 0 || host_len >= sizeof(target->host)) {
+        set_err(err, err_size, "invalid host in URL");
+        return -1;
+    }
+    memcpy(target->host, host_start, host_len);
+    target->host[host_len] = '\0';
+
+    if (port_start) {
+        const char *p;
+        if (port_start >= authority_end) {
+            set_err(err, err_size, "URL port is empty");
+            return -1;
+        }
+        for (p = port_start; p < authority_end; p++) {
+            if (!isdigit((unsigned char)*p)) {
+                set_err(err, err_size, "URL port must contain decimal digits only");
+                return -1;
+            }
+        }
+        port_number = strtol(port_start, &port_end, 10);
+        if (!port_end || port_end != authority_end || port_number < 1 || port_number > 65535) {
+            set_err(err, err_size, "URL port is outside 1..65535");
+            return -1;
+        }
+    }
+    snprintf(target->port, sizeof(target->port), "%ld", port_number);
+    if (*authority == '[') {
+        if (snprintf(target->host_header, sizeof(target->host_header),
+                     "[%s]:%s", target->host, target->port) >= (int)sizeof(target->host_header)) {
+            set_err(err, err_size, "IPv6 host header too long");
+            return -1;
+        }
+    } else if (snprintf(target->host_header, sizeof(target->host_header),
+                        "%s:%s", target->host, target->port) >= (int)sizeof(target->host_header)) {
+        set_err(err, err_size, "host header too long");
+        return -1;
+    }
+
+    if (path) {
+        const char *end = url + strlen(url);
+        const char *trimmed = end;
+        const char *p;
+        for (p = path; p < end; p++) {
+            if ((unsigned char)*p <= 0x20 || *p == '\\' || *p == '?' || *p == '#') {
+                set_err(err, err_size, "invalid character in URL base path");
+                return -1;
+            }
+        }
+        while (trimmed > path && trimmed[-1] == '/') {
+            trimmed--;
+        }
+        path_len = (size_t)(trimmed - path);
+    }
+    if (path_len + sizeof("/v1/chat/completions") > sizeof(target->request_path)) {
+        set_err(err, err_size, "URL base path is too long");
+        return -1;
+    }
+    if (path_len > 0) {
+        memcpy(target->request_path, path, path_len);
+    }
+    memcpy(target->request_path + path_len, "/v1/chat/completions",
+           sizeof("/v1/chat/completions"));
     return 0;
 }
 
@@ -573,14 +661,14 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
     set_socket_timeout(fd, SO_RCVTIMEO, (int)timeout_sec);
 
     header_n = snprintf(req_headers, sizeof(req_headers),
-                        "POST /v1/chat/completions HTTP/1.1\r\n"
-                        "Host: %s:%s\r\n"
+                        "POST %s HTTP/1.1\r\n"
+                        "Host: %s\r\n"
                         "Content-Type: application/json\r\n"
                         "Accept: application/json\r\n"
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n"
                         "\r\n",
-                        target.host, target.port, body_len);
+                        target.request_path, target.host_header, body_len);
     if (header_n <= 0 || (size_t)header_n >= sizeof(req_headers)) {
         set_err(err, err_size, "request headers too long");
         goto cleanup;
@@ -595,8 +683,25 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
         ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
 
         if (n > 0) {
+            const char *header_end;
+            if ((size_t)n > GF5_MAX_HTTP_RESPONSE - resp.len) {
+                set_err(err, err_size, "HTTP response exceeds %u-byte limit",
+                        (unsigned)GF5_MAX_HTTP_RESPONSE);
+                goto cleanup;
+            }
             if (bb_append(&resp, chunk, (size_t)n) != 0) {
                 set_err(err, err_size, "out of memory while reading response");
+                goto cleanup;
+            }
+            header_end = (const char *)memmem(resp.data, resp.len, "\\r\\n\\r\\n", 4);
+            if (!header_end && resp.len > GF5_MAX_HTTP_HEADERS) {
+                set_err(err, err_size, "HTTP response headers exceed %u-byte limit",
+                        (unsigned)GF5_MAX_HTTP_HEADERS);
+                goto cleanup;
+            }
+            if (header_end && (size_t)(header_end - resp.data) + 4 > GF5_MAX_HTTP_HEADERS) {
+                set_err(err, err_size, "HTTP response headers exceed %u-byte limit",
+                        (unsigned)GF5_MAX_HTTP_HEADERS);
                 goto cleanup;
             }
             if (response_done(&resp)) {
@@ -627,7 +732,11 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
     }
     header_len = (size_t)(sep - resp.data) + 4;
     parse_headers(resp.data, header_len, &status, &content_length, &chunked);
-    (void)content_length;
+    if (content_length > (long long)GF5_MAX_HTTP_RESPONSE) {
+        set_err(err, err_size, "HTTP Content-Length exceeds %u-byte limit",
+                (unsigned)GF5_MAX_HTTP_RESPONSE);
+        goto cleanup;
+    }
     payload_init = 1;
     if (chunked) {
         if (decode_chunked(resp.data + header_len, resp.len - header_len,
@@ -641,6 +750,12 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
         goto cleanup;
     }
 
+    if (!chunked && content_length >= 0 &&
+        (unsigned long long)content_length != (unsigned long long)payload.len) {
+        set_err(err, err_size, "truncated HTTP response: expected %lld body bytes, received %zu",
+                content_length, payload.len);
+        goto cleanup;
+    }
     if (status != 200) {
         set_err(err, err_size, "llama.cpp returned HTTP %d: %.400s",
                 status, payload.data ? payload.data : "");
