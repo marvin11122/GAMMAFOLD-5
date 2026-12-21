@@ -27,6 +27,8 @@
 #define GF5_TOTAL_CONTENT_MAX (1024u * 1024u)
 #define GF5_MODEL_PROMPT_MAX (128u * 1024u)
 #define GF5_MANIFEST_MAX_BYTES (1024u * 1024u)
+#define GF5_JOURNAL_MAX_BYTES (4u * 1024u * 1024u)
+#define GF5_JOURNAL_LINE_MAX 4096u
 
 /* ------------------------------------------------------------------------- */
 /* String buffer                                                              */
@@ -1136,6 +1138,174 @@ static int journal_simple(const char *journal_path, const char *event,
     return rc;
 }
 
+
+static int journal_event_string(const gf5_json_t *event, const char *key,
+                                char *dst, size_t dst_size,
+                                char *err, size_t err_size) {
+    const gf5_json_t *v = gf5_json_object_get(event, key);
+    const char *s = NULL;
+    size_t len = 0;
+    if (!v || !gf5_json_is_string(v))
+        return failf(err, err_size, "journal field %s must be a string", key);
+    s = gf5_json_string(v, &len);
+    if (!s || len == 0 || len >= dst_size || memchr(s, '\0', len) != NULL)
+        return failf(err, err_size, "journal field %s is invalid", key);
+    memcpy(dst, s, len);
+    dst[len] = '\0';
+    return 0;
+}
+
+static int journal_keys_exact(const gf5_json_t *event,
+                              const char *const *keys, size_t key_count) {
+    size_t i;
+    if (!gf5_json_is_object(event) || gf5_json_object_count(event) != key_count)
+        return 0;
+    for (i = 0; i < gf5_json_object_count(event); i++) {
+        size_t klen = 0, j;
+        const char *key = gf5_json_object_key_at(event, i, &klen);
+        int found = 0;
+        for (j = 0; j < key_count; j++) {
+            if (strlen(keys[j]) == klen && memcmp(key, keys[j], klen) == 0) {
+                found = 1; break;
+            }
+        }
+        if (!found) return 0;
+    }
+    return 1;
+}
+
+static int journal_validate_resume(const char *path, const char *run_id,
+                                   int completed, const char *manifest_status,
+                                   const char stage_status[GF5_TEAM_STAGE_COUNT][32],
+                                   const char stage_digest[GF5_TEAM_STAGE_COUNT][32],
+                                   char *err, size_t err_size) {
+    static const char *const simple_keys[] = {
+        "event", "run_id", "status", "completed_stages"
+    };
+    static const char *const stage_keys[] = {
+        "event", "run_id", "stage_index", "stage_id", "status", "output_digest"
+    };
+    char *data = NULL;
+    size_t data_len = 0, pos = 0, line_no = 0, stage_count = 0;
+    int started = 0, can_advance = 0, finished = 0, rc = -1;
+    if (read_file_bounded(path, GF5_JOURNAL_MAX_BYTES, &data, &data_len,
+                          err, err_size) != 0) return -1;
+    if (data_len == 0 || data[data_len - 1] != '\n') {
+        failf(err, err_size, "journal is empty or has an incomplete final line");
+        goto cleanup;
+    }
+    while (pos < data_len) {
+        char jerr[256], event_name[32], event_run[80], status[32];
+        const char *const *keys;
+        size_t key_count, line_len;
+        const char *nl = (const char *)memchr(data + pos, '\n', data_len - pos);
+        gf5_json_t *root = NULL;
+        const gf5_json_t *v;
+        long long count = -1;
+        if (!nl) { failf(err, err_size, "journal line %zu is truncated", line_no + 1); goto cleanup; }
+        line_len = (size_t)(nl - (data + pos)); line_no++;
+        if (line_len == 0 || line_len > GF5_JOURNAL_LINE_MAX) {
+            failf(err, err_size, "journal line %zu is empty or exceeds limit", line_no); goto cleanup;
+        }
+        if (gf5_json_parse(data + pos, line_len, &root, jerr, sizeof(jerr)) != 0) {
+            failf(err, err_size, "journal line %zu is invalid JSON: %s", line_no, jerr); goto cleanup;
+        }
+        if (!gf5_json_is_object(root) ||
+            journal_event_string(root, "event", event_name, sizeof(event_name), err, err_size) != 0 ||
+            journal_event_string(root, "run_id", event_run, sizeof(event_run), err, err_size) != 0) {
+            gf5_json_free(root); goto cleanup;
+        }
+        if (strcmp(event_run, run_id) != 0) {
+            failf(err, err_size, "journal line %zu run_id mismatch", line_no);
+            gf5_json_free(root); goto cleanup;
+        }
+        if (strcmp(event_name, "stage_validated") == 0) {
+            keys = stage_keys; key_count = sizeof(stage_keys) / sizeof(stage_keys[0]);
+        } else {
+            keys = simple_keys; key_count = sizeof(simple_keys) / sizeof(simple_keys[0]);
+        }
+        if (!journal_keys_exact(root, keys, key_count) ||
+            journal_event_string(root, "status", status, sizeof(status), err, err_size) != 0) {
+            failf(err, err_size, "journal line %zu has an invalid event schema", line_no);
+            gf5_json_free(root); goto cleanup;
+        }
+        v = gf5_json_object_get(root, "completed_stages");
+        if (strcmp(event_name, "stage_validated") != 0 &&
+            (!v || gf5_json_int64(v, &count) != 0 || count < 0 ||
+             count > (long long)GF5_TEAM_STAGE_COUNT)) {
+            failf(err, err_size, "journal line %zu has invalid completed_stages", line_no);
+            gf5_json_free(root); goto cleanup;
+        }
+        if (strcmp(event_name, "run_started") == 0) {
+            if (started || line_no != 1 || strcmp(status, "running") != 0 || count != 0) {
+                failf(err, err_size, "journal run_started is misplaced or inconsistent");
+                gf5_json_free(root); goto cleanup;
+            }
+            started = 1; can_advance = 1;
+        } else if (!started) {
+            failf(err, err_size, "journal must begin with run_started");
+            gf5_json_free(root); goto cleanup;
+        } else if (strcmp(event_name, "stage_validated") == 0) {
+            char stage_id[64], digest[32];
+            long long index = -1;
+            if (!can_advance || stage_count >= (size_t)completed ||
+                stage_count >= GF5_TEAM_STAGE_COUNT) {
+                failf(err, err_size, "journal stage event is out of sequence");
+                gf5_json_free(root); goto cleanup;
+            }
+            v = gf5_json_object_get(root, "stage_index");
+            if (!v || gf5_json_int64(v, &index) != 0 ||
+                index != (long long)stage_count + 1 ||
+                journal_event_string(root, "stage_id", stage_id, sizeof(stage_id), err, err_size) != 0 ||
+                journal_event_string(root, "output_digest", digest, sizeof(digest), err, err_size) != 0 ||
+                strcmp(stage_id, gf5_stages[stage_count].stage_id) != 0 ||
+                strcmp(status, stage_status[stage_count]) != 0 ||
+                strcmp(digest, stage_digest[stage_count]) != 0) {
+                failf(err, err_size, "journal stage %zu does not match validated artifact", stage_count + 1);
+                gf5_json_free(root); goto cleanup;
+            }
+            stage_count++;
+        } else if (strcmp(event_name, "run_failed") == 0) {
+            if (!can_advance || count != (long long)stage_count || strcmp(status, "failed") != 0) {
+                failf(err, err_size, "journal run_failed is inconsistent");
+                gf5_json_free(root); goto cleanup;
+            }
+            can_advance = 0;
+        } else if (strcmp(event_name, "run_resumed") == 0) {
+            if (finished || count != (long long)stage_count || count != completed ||
+                strcmp(status, manifest_status) != 0) {
+                failf(err, err_size, "journal run_resumed is inconsistent");
+                gf5_json_free(root); goto cleanup;
+            }
+            can_advance = 1;
+        } else if (strcmp(event_name, "run_finished") == 0) {
+            if (!can_advance || stage_count != GF5_TEAM_STAGE_COUNT ||
+                count != (long long)GF5_TEAM_STAGE_COUNT ||
+                strcmp(status, stage_status[GF5_TEAM_STAGE_COUNT - 1]) != 0) {
+                failf(err, err_size, "journal run_finished is inconsistent");
+                gf5_json_free(root); goto cleanup;
+            }
+            finished = 1; can_advance = 0;
+        } else {
+            failf(err, err_size, "journal line %zu has unknown event %s", line_no, event_name);
+            gf5_json_free(root); goto cleanup;
+        }
+        gf5_json_free(root);
+        pos += line_len + 1;
+    }
+    if (!started || stage_count != (size_t)completed ||
+        (completed == (int)GF5_TEAM_STAGE_COUNT && !finished) ||
+        (completed < (int)GF5_TEAM_STAGE_COUNT && finished)) {
+        failf(err, err_size, "journal history does not match manifest checkpoint");
+        goto cleanup;
+    }
+    rc = 0;
+cleanup:
+    free(data);
+    return rc;
+}
+
+
 static int journal_stage(const char *journal_path, const char *run_id,
                          int stage_index, const char *stage_id,
                          const char *status, const char *output_digest,
@@ -2230,6 +2400,8 @@ int gf5_run_buf(const char *provider, const char *run_id, const char *run_dir,
                   provider_name, manifest.provider);
             goto cleanup;
         }
+        char resume_stage_status[GF5_TEAM_STAGE_COUNT][32] = {{0}};
+        char resume_stage_digest[GF5_TEAM_STAGE_COUNT][32] = {{0}};
         completed = manifest.completed_stages;
         for (stage_index = 0; stage_index < (size_t)completed; stage_index++) {
             char next_digest[32];
@@ -2261,6 +2433,8 @@ int gf5_run_buf(const char *provider, const char *run_id, const char *run_dir,
             prior_json = next_json;
             snprintf(prior_digest, sizeof(prior_digest), "%s", next_digest);
             snprintf(prior_status, sizeof(prior_status), "%s", next_status);
+            snprintf(resume_stage_status[stage_index], sizeof(resume_stage_status[stage_index]), "%s", next_status);
+            snprintf(resume_stage_digest[stage_index], sizeof(resume_stage_digest[stage_index]), "%s", next_digest);
             if (stage_index == GF5_TEAM_STAGE_COUNT - 1) {
                 qa_passed = qp;
                 qa_total = qt;
@@ -2304,6 +2478,12 @@ int gf5_run_buf(const char *provider, const char *run_id, const char *run_dir,
             failf(err, err_size,
                   "manifest status %s is invalid for %d completed stages",
                   manifest.status, completed);
+            goto cleanup;
+        }
+        if (journal_validate_resume(journal_path, run_id, completed, manifest.status,
+                                    resume_stage_status, resume_stage_digest,
+                                    merr, sizeof(merr)) != 0) {
+            failf(err, err_size, "resume journal validation failed: %s", merr);
             goto cleanup;
         }
         if (journal_simple(journal_path, "run_resumed", run_id,
