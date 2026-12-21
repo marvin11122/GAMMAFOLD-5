@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-label="GammaFold 5 architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#05070f"/>
+      <stop offset="1" stop-color="#0d1226"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22e5ff"/>
+      <stop offset="0.55" stop-color="#ff2fb9"/>
+      <stop offset="1" stop-color="#e0ff44"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#22e5ff"/>
+    </marker>
+    <marker id="arrowPink" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#ff2fb9"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="620" fill="url(#bg)"/>
+  <g stroke="#22e5ff" stroke-opacity="0.08">
+    <path d="M0 40H1200M0 120H1200M0 200H1200M0 280H1200M0 360H1200M0 440H1200M0 520H1200M0 600H1200"/>
+    <path d="M40 0V620M120 0V620M200 0V620M280 0V620M360 0V620M440 0V620M520 0V620M600 0V620M680 0V620M760 0V620M840 0V620M920 0V620M1000 0V620M1080 0V620M1160 0V620"/>
+  </g>
+
+  <text x="40" y="52" font-family="monospace" font-size="20" font-weight="bold" fill="url(#accent)">GAMMAFOLD 5 // ARCHITECTURE</text>
+  <text x="1160" y="52" text-anchor="end" font-family="monospace" font-size="14" fill="#93a7bd">native core · no runtime · 4 languages</text>
+
+  <!-- ASM -->
+  <g>
+    <rect x="50" y="110" width="240" height="140" rx="14" fill="#081021" stroke="#22e5ff" stroke-width="2"/>
+    <text x="170" y="144" text-anchor="middle" font-family="monospace" font-size="18" font-weight="bold" fill="#22e5ff">x86-64 ASM</text>
+    <text x="170" y="170" text-anchor="middle" font-family="monospace" font-size="13" fill="#d7e3ef">asm/mix64.asm</text>
+    <text x="170" y="195" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">gf5_fnv1a64 · gf5_mix64</text>
+    <text x="170" y="218" text-anchor="middle" font-family="monospace" font-size="12" fill="#e0ff44">NASM · SysV ABI · PIC</text>
+  </g>
+
+  <!-- C core -->
+  <g>
+    <rect x="380" y="110" width="300" height="140" rx="14" fill="#0a0f24" stroke="#4a7dff" stroke-width="2"/>
+    <text x="530" y="144" text-anchor="middle" font-family="monospace" font-size="18" font-weight="bold" fill="#22e5ff">C CORE · libgammafold.so</text>
+    <text x="530" y="170" text-anchor="middle" font-family="monospace" font-size="13" fill="#d7e3ef">team_ai.c · gf5_http.c</text>
+    <text x="530" y="195" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">registry · prompts · routing · HTTP</text>
+    <text x="530" y="218" text-anchor="middle" font-family="monospace" font-size="12" fill="#e0ff44">gcc -Wall -Wextra -Werror</text>
+  </g>
+
+  <!-- Lisp -->
+  <g>
+    <rect x="770" y="110" width="380" height="140" rx="14" fill="#0d0a20" stroke="#ff2fb9" stroke-width="2"/>
+    <text x="960" y="144" text-anchor="middle" font-family="monospace" font-size="18" font-weight="bold" fill="#ff2fb9">COMMON LISP · SBCL</text>
+    <text x="960" y="170" text-anchor="middle" font-family="monospace" font-size="13" fill="#d7e3ef">lisp/orchestrator.lisp · SB-ALIEN</text>
+    <text x="960" y="195" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">registry · prompts · pipeline · llama.cpp client</text>
+    <text x="960" y="218" text-anchor="middle" font-family="monospace" font-size="12" fill="#e0ff44">byte-identical prompt parity with C</text>
+  </g>
+
+  <!-- arrows row 1 -->
+  <g stroke="#22e5ff" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M290 180H370"/>
+  </g>
+  <g stroke="#ff2fb9" stroke-width="2" fill="none" marker-end="url(#arrowPink)">
+    <path d="M685 180H760"/>
+  </g>
+  <text x="330" y="170" text-anchor="middle" font-family="monospace" font-size="11" fill="#93a7bd">links</text>
+  <text x="722" y="170" text-anchor="middle" font-family="monospace" font-size="11" fill="#93a7bd">dlopen + FFI</text>
+
+  <!-- Lean -->
+  <g>
+    <rect x="50" y="330" width="330" height="150" rx="14" fill="#061a16" stroke="#48ff9a" stroke-width="2"/>
+    <text x="215" y="366" text-anchor="middle" font-family="monospace" font-size="18" font-weight="bold" fill="#48ff9a">LEAN 4 PROOFS</text>
+    <text x="215" y="394" text-anchor="middle" font-family="monospace" font-size="13" fill="#d7e3ef">lean/TeamAI.lean</text>
+    <text x="215" y="420" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">4 agents · 5 stages · stage owners valid</text>
+    <text x="215" y="444" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">FNV-1a + splitmix64 test vectors</text>
+    <text x="215" y="466" text-anchor="middle" font-family="monospace" font-size="12" fill="#e0ff44">native_decide · kernel checked</text>
+  </g>
+
+  <!-- llama.cpp -->
+  <g>
+    <rect x="450" y="330" width="330" height="150" rx="14" fill="#170f06" stroke="#e0ff44" stroke-width="2"/>
+    <text x="615" y="366" text-anchor="middle" font-family="monospace" font-size="18" font-weight="bold" fill="#e0ff44">llama.cpp · :8080</text>
+    <text x="615" y="394" text-anchor="middle" font-family="monospace" font-size="13" fill="#d7e3ef">POST /v1/chat/completions</text>
+    <text x="615" y="420" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">gemma4-beast · content JSON decode</text>
+    <text x="615" y="444" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">raw POSIX sockets · no libcurl</text>
+    <text x="615" y="466" text-anchor="middle" font-family="monospace" font-size="12" fill="#e0ff44">C ask + Lisp ask</text>
+  </g>
+
+  <!-- CLI -->
+  <g>
+    <rect x="850" y="330" width="300" height="150" rx="14" fill="#0b1020" stroke="url(#accent)" stroke-width="2"/>
+    <text x="1000" y="366" text-anchor="middle" font-family="monospace" font-size="18" font-weight="bold" fill="#22e5ff">CLI + VERIFICATION</text>
+    <text x="1000" y="394" text-anchor="middle" font-family="monospace" font-size="12" fill="#d7e3ef">build/gammafold5</text>
+    <text x="1000" y="418" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">list · route · hash · prompt · pipeline</text>
+    <text x="1000" y="440" text-anchor="middle" font-family="monospace" font-size="12" fill="#93a7bd">request · ask · selftest</text>
+    <text x="1000" y="464" text-anchor="middle" font-family="monospace" font-size="12" fill="#e0ff44">tests/run_tests.sh · 47 checks</text>
+  </g>
+
+  <!-- connecting lines -->
+  <g stroke="#22e5ff" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M530 250V320"/>
+    <path d="M960 250V320"/>
+  </g>
+  <g stroke="#48ff9a" stroke-width="2" fill="none" stroke-dasharray="6 5" marker-end="url(#arrow)">
+    <path d="M380 405H440"/>
+  </g>
+  <g stroke="#e0ff44" stroke-width="2" fill="none" stroke-dasharray="6 5" marker-end="url(#arrow)">
+    <path d="M780 405H840"/>
+  </g>
+
+  <!-- footer -->
+  <text x="40" y="548" font-family="monospace" font-size="13" fill="#6f8198">route = splitmix64(fnv1a64(prompt)) % 4</text>
+  <text x="40" y="572" font-family="monospace" font-size="13" fill="#6f8198">pipeline: Product Owner → Architect → Designer → Developer → QA Specialist</text>
+  <text x="1160" y="572" text-anchor="end" font-family="monospace" font-size="13" fill="#22e5ff">GAMMAFOLD-5 / ULTRA</text>
+</svg>
