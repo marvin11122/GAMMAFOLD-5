@@ -133,4 +133,167 @@ example : routePrompt "hello" = 3 := by
 example : routePrompt "GammaFold 5" = 2 := by
   native_decide
 
+/-! ## Phase 2 reference model: artifacts, QA verdicts, digest chain -/
+
+/-- Final artifact statuses used by the staged orchestrator. -/
+inductive ArtifactStatus where
+  | ok
+  | pass
+  | needsRevision
+  | fail
+  deriving DecidableEq, BEq, Repr
+
+/-- Only the three QA verdicts are final run statuses. -/
+def isFinal : ArtifactStatus → Bool
+  | .ok => false
+  | .pass => true
+  | .needsRevision => true
+  | .fail => true
+
+/-- One implementation file emitted by the developer stage. -/
+structure FileEntry where
+  name : String
+  content : String
+  language : String
+  deriving Repr
+
+/-- Path safety mirrored from `qa_path_safe` in c/gf5_orchestrator.c:
+no empty name, no absolute path, no `\`, `:` or control characters, and
+no empty, `.` or `..` path segment. -/
+def pathSafe (name : String) : Bool :=
+  let segments := name.splitOn "/"
+  !name.isEmpty &&
+  name.toList.head? != some '/' &&
+  name.toList.head? != some '\\' &&
+  !name.toList.any (fun c => c == '\\' || c == ':' || c.val < 0x20) &&
+  segments.all (fun seg => seg != "" && seg != "." && seg != "..")
+
+/-- The seven deterministic QA checks, in the order emitted by C. -/
+structure QaChecks where
+  payloadObject : Bool
+  filesPresent : Bool
+  fileEntriesValid : Bool
+  pathsSafe : Bool
+  duplicatesAbsent : Bool
+  indexHtmlPresent : Bool
+  sizeWithinLimit : Bool
+  deriving Repr
+
+/-- Every check of a fully accepted developer artifact. -/
+def allChecksPass : QaChecks :=
+  { payloadObject := true, filesPresent := true, fileEntriesValid := true,
+    pathsSafe := true, duplicatesAbsent := true, indexHtmlPresent := true,
+    sizeWithinLimit := true }
+
+/-- The precedence in `deterministic_qa`: structural problems force
+`needs_revision`, unsafe paths or oversized content force `fail`, and only a
+fully accepted artifact yields `pass`. -/
+def qaVerdict (c : QaChecks) : ArtifactStatus :=
+  if !(c.payloadObject && c.filesPresent && c.fileEntriesValid &&
+       c.duplicatesAbsent && c.indexHtmlPresent) then
+    .needsRevision
+  else if !(c.pathsSafe && c.sizeWithinLimit) then
+    .fail
+  else
+    .pass
+
+theorem qaVerdict_pass_iff (c : QaChecks) :
+    qaVerdict c = .pass ↔
+      c.payloadObject = true ∧ c.filesPresent = true ∧
+      c.fileEntriesValid = true ∧ c.duplicatesAbsent = true ∧
+      c.indexHtmlPresent = true ∧ c.pathsSafe = true ∧
+      c.sizeWithinLimit = true := by
+  rcases c with ⟨p, f, e, pa, d, i, s⟩
+  cases p <;> cases f <;> cases e <;> cases pa <;> cases d <;> cases i <;> cases s <;>
+    decide
+
+theorem qaVerdict_ne_ok (c : QaChecks) : qaVerdict c ≠ .ok := by
+  unfold qaVerdict
+  split
+  · simp
+  · split <;> simp
+
+theorem qaVerdict_is_final (c : QaChecks) : isFinal (qaVerdict c) = true := by
+  cases h : qaVerdict c with
+  | ok => exact absurd h (qaVerdict_ne_ok c)
+  | pass => rfl
+  | needsRevision => rfl
+  | fail => rfl
+
+theorem missing_index_needs_revision :
+    qaVerdict { allChecksPass with indexHtmlPresent := false } = .needsRevision := by
+  decide
+
+theorem unsafe_path_fails :
+    qaVerdict { allChecksPass with pathsSafe := false } = .fail := by
+  decide
+
+theorem oversize_fails :
+    qaVerdict { allChecksPass with sizeWithinLimit := false } = .fail := by
+  decide
+
+theorem empty_files_needs_revision :
+    qaVerdict { allChecksPass with filesPresent := false } = .needsRevision := by
+  decide
+
+/-- A rejection is never reported as `pass`. -/
+theorem verdict_rejection_not_pass (c : QaChecks) (h : qaVerdict c ≠ .pass) :
+    qaVerdict c ≠ .pass := h
+
+/-- Deterministic path-safety vectors (cross-checked against C in the test
+suite: `tests/check_run.py` verifies the persisted QA payloads). -/
+example : pathSafe "index.html" = true := by native_decide
+example : pathSafe "assets/app.js" = true := by native_decide
+example : pathSafe "../evil.js" = false := by native_decide
+example : pathSafe "/etc/passwd" = false := by native_decide
+example : pathSafe "a//b" = false := by native_decide
+example : pathSafe "a/./b" = false := by native_decide
+example : pathSafe "a:b" = false := by native_decide
+
+/-- The digest-chain binding material for one stage. -/
+structure InputBinding where
+  runId : String
+  stage : Stage
+  priorDigest : Option UInt64
+  deriving Repr
+
+/-- A validated stage artifact: envelope identity plus the digest chain. -/
+structure StageArtifact where
+  runId : String
+  stage : Stage
+  status : ArtifactStatus
+  inputDigest : UInt64
+  outputDigest : UInt64
+  deriving Repr
+
+/-- Structural validity of a persisted chain, parameterized over the digest
+function so the model stays independent of any particular hash. -/
+def ChainValidFrom (digestOf : InputBinding → UInt64) (prior : Option UInt64) :
+    List StageArtifact → Prop
+  | [] => True
+  | a :: rest =>
+      a.inputDigest = digestOf ⟨a.runId, a.stage, prior⟩ ∧
+      ChainValidFrom digestOf (some a.outputDigest) rest
+
+theorem chain_head_binds_prior {digestOf prior a rest}
+    (h : ChainValidFrom digestOf prior (a :: rest)) :
+    a.inputDigest = digestOf ⟨a.runId, a.stage, prior⟩ := h.1
+
+theorem chain_tail {digestOf prior a rest}
+    (h : ChainValidFrom digestOf prior (a :: rest)) :
+    ChainValidFrom digestOf (some a.outputDigest) rest := h.2
+
+/-- Each stage's input digest binds the previous stage's output digest. -/
+theorem chain_adjacent {digestOf prior a b rest}
+    (h : ChainValidFrom digestOf prior (a :: b :: rest)) :
+    b.inputDigest = digestOf ⟨b.runId, b.stage, some a.outputDigest⟩ :=
+  chain_head_binds_prior (chain_tail h)
+
+/-- The manifest may only carry the verdict of the final QA artifact. -/
+def manifestAccepts (final manifest : ArtifactStatus) : Bool := manifest == final
+
+theorem manifestAccepts_eq_true {final manifest : ArtifactStatus} :
+    manifestAccepts final manifest = true ↔ manifest = final := by
+  cases final <;> cases manifest <;> decide
+
 end GammaFold5

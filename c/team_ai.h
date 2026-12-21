@@ -79,6 +79,13 @@ size_t gf5_format_chat_json(const char *agent_id, const char *prompt,
                             double temperature,
                             char *out, size_t out_size);
 
+/* Same payload with an explicit system prompt (orchestrator stages). */
+size_t gf5_format_chat_json_raw(const char *system_prompt,
+                                const char *user_prompt,
+                                const char *model, int max_tokens,
+                                double temperature,
+                                char *out, size_t out_size);
+
 /*
  * Blocking llama.cpp HTTP client (POSIX sockets, no external library).
  * POSTs gf5_format_chat_json() to <url>/v1/chat/completions and returns a
@@ -90,6 +97,12 @@ char *gf5_llm_ask(const char *url, const char *model, const char *agent_id,
                   int max_tokens, double temperature, int raw_json,
                   char *err, size_t err_size);
 
+/* Explicit-system-prompt llama.cpp call used by staged orchestration. */
+char *gf5_llm_ask_raw(const char *url, const char *model,
+                      const char *system_prompt, const char *user_prompt,
+                      int max_tokens, double temperature, int raw_json,
+                      char *err, size_t err_size);
+
 /* Buffer variant for FFI callers (e.g. Common Lisp / SB-ALIEN). Returns 0 on
  * success, -1 on error. *out_len receives the produced length. */
 int gf5_llm_ask_buf(const char *url, const char *model, const char *agent_id,
@@ -97,6 +110,36 @@ int gf5_llm_ask_buf(const char *url, const char *model, const char *agent_id,
                     int max_tokens, double temperature, int raw_json,
                     char *out, size_t out_size, size_t *out_len,
                     char *err, size_t err_size);
+
+/* ------------------------------------------------------------------------- */
+/* Staged native orchestrator (gf5_orchestrator.c)                           */
+/* ------------------------------------------------------------------------- */
+
+#define GF5_ARTIFACT_SCHEMA_VERSION 1
+#define GF5_ARTIFACT_MAX_BYTES (2u * 1024u * 1024u)
+#define GF5_RUN_DEFAULT_MAX_TOKENS 2048
+
+/*
+ * Execute (or resume) the real five-stage GammaFold 5 pipeline.
+ *
+ * provider: "mock" (deterministic, offline) or "llama" (llama.cpp /v1).
+ * run_dir : base directory; the run journal lives in <run_dir>/<run_id>/.
+ * request : immutable original user request (max 64 KiB).
+ * resume  : validate the persisted prefix and continue without rerunning
+ *           already validated stages.
+ * retries : bounded retries for retryable provider failures (0..8).
+ *
+ * Output is a deterministic report (stage lines, digests, QA count, final
+ * run_status) suitable for C/Common Lisp differential checks. Returns 0 when
+ * the orchestration reached a final QA verdict (pass, needs_revision or fail)
+ * and -1 on validation/provider/journal errors. On error, out contains the
+ * report produced so far and err describes the failure.
+ */
+int gf5_run_buf(const char *provider, const char *run_id, const char *run_dir,
+                const char *request, const char *url, const char *model,
+                int max_tokens, double temperature, int resume, int retries,
+                int verbose, char *out, size_t out_size, size_t *out_len,
+                char *err, size_t err_size);
 
 #ifdef __cplusplus
 }

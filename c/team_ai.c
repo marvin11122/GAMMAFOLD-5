@@ -447,27 +447,20 @@ size_t gf5_format_request_json(const char *agent_id, const char *prompt,
     return n;
 }
 
-size_t gf5_format_chat_json(const char *agent_id, const char *prompt,
-                            int team_mode, int verbose,
-                            const char *model, int max_tokens,
-                            double temperature,
-                            char *out, size_t out_size) {
-    const gf5_agent_t *agent = gf5_agent_by_id(agent_id);
+size_t gf5_format_chat_json_raw(const char *system_prompt,
+                                const char *user_prompt,
+                                const char *model, int max_tokens,
+                                double temperature,
+                                char *out, size_t out_size) {
     const char *model_s = (model && *model) ? model : GF5_DEFAULT_LLM_MODEL;
-    const char *user_prompt = prompt ? prompt : "";
-    strbuf_t sys;
+    const char *user_s = user_prompt ? user_prompt : "";
+    const char *sys_s = system_prompt ? system_prompt : "";
     strbuf_t req;
     size_t n;
 
-    if (!agent) {
-        agent = &gf5_agents[0];
-    }
     if (max_tokens <= 0) {
         max_tokens = GF5_DEFAULT_MAX_TOKENS;
     }
-
-    sb_init(&sys);
-    build_system_prompt(&sys, agent->id, team_mode, verbose);
 
     sb_init(&req);
     sb_append(&req, "{\n");
@@ -476,10 +469,10 @@ size_t gf5_format_chat_json(const char *agent_id, const char *prompt,
     sb_append(&req, ",\n");
     sb_append(&req, "  \"messages\": [\n");
     sb_append(&req, "    { \"role\": \"system\", \"content\": ");
-    sb_json_string(&req, sys.data ? sys.data : "");
+    sb_json_string(&req, sys_s);
     sb_append(&req, " },\n");
     sb_append(&req, "    { \"role\": \"user\", \"content\": ");
-    sb_json_string(&req, user_prompt);
+    sb_json_string(&req, user_s);
     sb_append(&req, " }\n");
     sb_append(&req, "  ],\n");
     sb_append(&req, "  \"stream\": false,\n");
@@ -489,6 +482,25 @@ size_t gf5_format_chat_json(const char *agent_id, const char *prompt,
 
     n = sb_emit(&req, out, out_size);
     sb_free(&req);
+    return n;
+}
+
+size_t gf5_format_chat_json(const char *agent_id, const char *prompt,
+                            int team_mode, int verbose,
+                            const char *model, int max_tokens,
+                            double temperature,
+                            char *out, size_t out_size) {
+    const gf5_agent_t *agent = gf5_agent_by_id(agent_id);
+    strbuf_t sys;
+    size_t n;
+
+    if (!agent) {
+        agent = &gf5_agents[0];
+    }
+    sb_init(&sys);
+    build_system_prompt(&sys, agent->id, team_mode, verbose);
+    n = gf5_format_chat_json_raw(sys.data ? sys.data : "", prompt, model,
+                                 max_tokens, temperature, out, out_size);
     sb_free(&sys);
     return n;
 }

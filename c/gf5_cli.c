@@ -19,9 +19,13 @@ static void usage(FILE *f) {
         "  gammafold5 request [--team] [--verbose] <agent-id> <provider> <model> <prompt...>\n"
         "  gammafold5 ask [--team] [--verbose] [--raw] [--agent <id>] [--url URL]\n"
         "                 [--model MODEL] [--max-tokens N] [--temperature T] <prompt...>\n"
+        "  gammafold5 run [--provider mock|llama] [--run-dir DIR] [--run-id ID]\n"
+        "                 [--resume] [--retries N] [--url URL] [--model MODEL]\n"
+        "                 [--max-tokens N] [--temperature T] [--verbose] <request...>\n"
         "  gammafold5 selftest\n"
         "\n"
         "ask talks to llama.cpp (default %s, model %s).\n"
+        "run executes the observable 5-stage pipeline with artifacts and journal.\n"
         "Agents: architect, designer, engineer, minimalist\n",
         GF5_VERSION, GF5_DEFAULT_LLM_URL, GF5_DEFAULT_LLM_MODEL);
 }
@@ -403,6 +407,136 @@ int main(int argc, char **argv) {
         fputs(buf, stdout);
         free(buf);
         return 0;
+    }
+
+    if (strcmp(cmd, "run") == 0) {
+        const char *provider = "mock";
+        const char *run_dir = getenv("GF5_RUN_DIR");
+        const char *run_id = NULL;
+        const char *url = getenv("GF5_LLM_URL");
+        const char *model = getenv("GF5_LLM_MODEL");
+        int resume = 0;
+        int verbose = 0;
+        int max_tokens = GF5_RUN_DEFAULT_MAX_TOKENS;
+        int retries = 1;
+        double temperature = 0.2;
+        int i = 2;
+        char *request;
+        char request_digest_input[19];
+        char auto_id[40];
+        char *report;
+        char err[1024];
+        size_t report_len = 0;
+        int rc;
+
+        if (!run_dir || !*run_dir) {
+            run_dir = "runs";
+        }
+        if (!url || !*url) {
+            url = GF5_DEFAULT_LLM_URL;
+        }
+        if (!model || !*model) {
+            model = GF5_DEFAULT_LLM_MODEL;
+        }
+        while (i < argc) {
+            const char *a = argv[i];
+
+            if (strcmp(a, "--provider") == 0 && i + 1 < argc) {
+                provider = argv[i + 1];
+                i += 2;
+            } else if (strcmp(a, "--run-dir") == 0 && i + 1 < argc) {
+                run_dir = argv[i + 1];
+                i += 2;
+            } else if (strcmp(a, "--run-id") == 0 && i + 1 < argc) {
+                run_id = argv[i + 1];
+                i += 2;
+            } else if (strcmp(a, "--resume") == 0) {
+                resume = 1;
+                i++;
+            } else if (strcmp(a, "--verbose") == 0) {
+                verbose = 1;
+                i++;
+            } else if (strcmp(a, "--url") == 0 && i + 1 < argc) {
+                url = argv[i + 1];
+                i += 2;
+            } else if (strcmp(a, "--model") == 0 && i + 1 < argc) {
+                model = argv[i + 1];
+                i += 2;
+            } else if (strcmp(a, "--retries") == 0 && i + 1 < argc) {
+                char *endp = NULL;
+                long v = strtol(argv[i + 1], &endp, 10);
+                if (!endp || *endp != '\0' || v < 0 || v > 8) {
+                    fprintf(stderr, "gammafold5: invalid --retries %s (0..8)\n",
+                            argv[i + 1]);
+                    return 2;
+                }
+                retries = (int)v;
+                i += 2;
+            } else if (strcmp(a, "--max-tokens") == 0 && i + 1 < argc) {
+                char *endp = NULL;
+                long v = strtol(argv[i + 1], &endp, 10);
+                if (!endp || *endp != '\0' || v <= 0 || v > 1000000) {
+                    fprintf(stderr, "gammafold5: invalid --max-tokens %s\n",
+                            argv[i + 1]);
+                    return 2;
+                }
+                max_tokens = (int)v;
+                i += 2;
+            } else if (strcmp(a, "--temperature") == 0 && i + 1 < argc) {
+                char *endp = NULL;
+                double v = strtod(argv[i + 1], &endp);
+                if (!endp || *endp != '\0' || v < 0.0 || v > 5.0) {
+                    fprintf(stderr, "gammafold5: invalid --temperature %s\n",
+                            argv[i + 1]);
+                    return 2;
+                }
+                temperature = v;
+                i += 2;
+            } else if (a[0] == '-' && a[1] == '-' && strcmp(a, "--") != 0) {
+                fprintf(stderr, "gammafold5: unknown option %s\n", a);
+                return 2;
+            } else if (strcmp(a, "--") == 0) {
+                i++;
+                break;
+            } else {
+                break;
+            }
+        }
+        if (i >= argc) {
+            fprintf(stderr, "gammafold5: run requires a request\n");
+            return 2;
+        }
+        request = join_args(argc, argv, i);
+        if (!request) {
+            return 1;
+        }
+        if (!run_id) {
+            uint64_t h = gf5_hash_prompt(request);
+            snprintf(request_digest_input, sizeof(request_digest_input),
+                     "0x%016llx", (unsigned long long)h);
+            snprintf(auto_id, sizeof(auto_id), "run-%s",
+                     request_digest_input + 2);
+            run_id = auto_id;
+        }
+        report = (char *)malloc(16384);
+        if (!report) {
+            free(request);
+            return 1;
+        }
+        err[0] = '\0';
+        rc = gf5_run_buf(provider, run_id, run_dir, request, url, model,
+                         max_tokens, temperature, resume, retries, verbose,
+                         report, 16384, &report_len, err, sizeof(err));
+        if (report[0] != '\0') {
+            fputs(report, stdout);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "gammafold5: run error: %s\n",
+                    err[0] ? err : "unknown error");
+        }
+        free(report);
+        free(request);
+        return rc == 0 ? 0 : 1;
     }
 
     if (strcmp(cmd, "ask") == 0) {
