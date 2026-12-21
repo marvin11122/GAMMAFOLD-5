@@ -95,10 +95,14 @@ Implemented in `c/gf5_orchestrator.c`, `c/gf5_json.c` and `lisp/orchestrator.lis
 - **Persistence and recovery.** `<run-dir>/<run-id>/manifest.json`,
   `journal.jsonl` and `stage-NN-<stage_id>.json`; atomic temp+rename writes;
   append-only journal (`run_started`, `stage_validated`, `run_failed`,
-  `run_resumed`, `run_finished`). Resume re-validates the envelope, digest
-  chain, QA recomputation, manifest request/provider/status and skips validated
-  stages. Tampering with an artifact, digest, request, provider, manifest or
-  journal fails closed.
+  `run_resumed`, `run_finished`). Resume re-validates the envelope, digest chain, QA recomputation and
+  manifest request/provider/status, then validates the complete bounded JSONL
+  journal before appending `run_resumed`. Exact event schemas, run identity,
+  event order, stage indices/statuses and artifact digests must match. Malformed,
+  truncated or inconsistent journal history fails closed. Regression tests
+  cover malformed JSON, altered digest, wrong run ID, missing start event and
+  a truncated final line. FNV-1a/SplitMix is a consistency checksum, not
+  cryptographic authentication.
 - **Providers.** `mock` is deterministic and offline; `llama` uses the native
   HTTP client with stage-specific prompts. Retries are bounded (0..8) and only
   apply to retryable provider errors.
