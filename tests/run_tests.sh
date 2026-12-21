@@ -46,6 +46,38 @@ expect_diff() {
     fi
 }
 
+expect_rc() {
+    local name="$1" expected="$2"; shift 2
+    local rc=0
+    "$@" >"$TMPDIR_GF5/last.out" 2>"$TMPDIR_GF5/last.err" || rc=$?
+    if [ "$rc" -eq "$expected" ]; then
+        pass "$name"
+    else
+        fail "$name (exit $rc, expected $expected)"
+        sed -n '1,5p' "$TMPDIR_GF5/last.err" >&2
+    fi
+}
+
+expect_last_stderr() {
+    local name="$1" needle="$2"
+    expect_contains "$name" "$(cat "$TMPDIR_GF5/last.err")" "$needle"
+}
+
+expect_last_stdout_tail() {
+    local name="$1" expected="$2"
+    expect_eq "$name" "$expected" "$(tail -n 1 "$TMPDIR_GF5/last.out")"
+}
+
+expect_check_run() {
+    local name="$1"; shift
+    if python3 tests/check_run.py "$@" >"$TMPDIR_GF5/check_run.out" 2>&1; then
+        pass "$name ($(grep -o '[0-9]* checks passed' "$TMPDIR_GF5/check_run.out" | tail -n 1))"
+    else
+        fail "$name"
+        cat "$TMPDIR_GF5/check_run.out" >&2
+    fi
+}
+
 echo "== C / x86-64 assembly =="
 
 if "$BIN" selftest | grep -q "selftest: all checks passed"; then
@@ -134,6 +166,150 @@ EOF
 "$BIN" pipeline hello >"$TMPDIR_GF5/pipeline_actual.txt"
 expect_diff "C pipeline output" "$TMPDIR_GF5/pipeline_expected.txt" "$TMPDIR_GF5/pipeline_actual.txt"
 
+echo "== Staged run: success, resume, journal =="
+
+RUNROOT="$TMPDIR_GF5/runs"
+RUN_REQ="build a tiny page"
+expect_rc "run succeeds" 0 "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id ok1 "$RUN_REQ"
+expect_last_stdout_tail "run final status" "run_status=pass qa_checks=7/7"
+expect_eq "run report has 6 lines" "6" "$(wc -l <"$TMPDIR_GF5/last.out" | tr -d ' ')"
+expect_contains "run stage 1 line" "$(cat "$TMPDIR_GF5/last.out")" "1/5 product_owner owner=architect status=ok input_digest=0x"
+expect_contains "run stage 5 line" "$(cat "$TMPDIR_GF5/last.out")" "5/5 qa_specialist owner=minimalist status=pass input_digest=0x"
+expect_check_run "run artifacts reference-valid" --dir "$RUNROOT" --run-id ok1 --request "$RUN_REQ" --expect-status pass --expect-qa 7/7
+cp "$TMPDIR_GF5/last.out" "$TMPDIR_GF5/run_ok_report.txt"
+
+expect_rc "fresh run refuses existing journal" 1 "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id ok1 "$RUN_REQ"
+expect_last_stderr "existing journal error" "already exists"
+
+expect_rc "complete resume succeeds" 0 "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id ok1 --resume "$RUN_REQ"
+expect_diff "resume replays identical report" "$TMPDIR_GF5/run_ok_report.txt" "$TMPDIR_GF5/last.out"
+expect_check_run "resumed artifacts reference-valid" --dir "$RUNROOT" --run-id ok1 --request "$RUN_REQ" --expect-status pass --expect-qa 7/7
+expect_contains "journal records run_resumed" "$(cat "$RUNROOT/ok1/journal.jsonl")" '"event":"run_resumed"'
+
+echo "== Staged run: deterministic QA verdicts =="
+
+qa_case() {
+    local name="$1" reject="$2" want_status="$3" want_checks="$4"
+    expect_rc "qa $name reaches a verdict" 0 env GF5_MOCK_QA_REJECT="$reject" \
+        "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id "qa_$name" "$RUN_REQ"
+    expect_last_stdout_tail "qa $name report" "run_status=$want_status qa_checks=$want_checks"
+    expect_check_run "qa $name reference-valid" --dir "$RUNROOT" --run-id "qa_$name" \
+        --request "$RUN_REQ" --expect-status "$want_status"
+}
+qa_case missing_index missing_index needs_revision 6/7
+qa_case empty_files empty_files needs_revision 1/7
+qa_case unsafe_path unsafe_path fail 6/7
+qa_case empty_content empty_content needs_revision 2/7
+qa_case oversize oversize fail 6/7
+
+echo "== Staged run: provider failures, retries, recovery =="
+
+expect_rc "provider failure with retries" 1 env GF5_MOCK_FAIL_STAGE=designer \
+    "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id fail_r2 --retries 2 "$RUN_REQ"
+expect_last_stderr "retry attempt count" "provider failed after 3 attempt(s)"
+expect_contains "failed stage 3 not reached" "$(cat "$TMPDIR_GF5/last.out")" "2/5 architect owner=architect status=ok"
+expect_check_run "failed run journal consistent" --dir "$RUNROOT" --run-id fail_r2 \
+    --request "$RUN_REQ" --expect-completed 2 --expect-status failed
+
+expect_rc "provider failure without retries" 1 env GF5_MOCK_FAIL_STAGE=designer \
+    "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id fail_r0 --retries 0 "$RUN_REQ"
+expect_last_stderr "single attempt error" "mock provider timeout at stage designer"
+if grep -q "attempt(s)" "$TMPDIR_GF5/last.err"; then
+    fail "no attempt suffix for single attempt"
+else
+    pass "no attempt suffix for single attempt"
+fi
+
+expect_rc "resume recovers failed run" 0 "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id fail_r2 --resume "$RUN_REQ"
+expect_last_stdout_tail "recovered run final status" "run_status=pass qa_checks=7/7"
+expect_check_run "recovered run reference-valid" --dir "$RUNROOT" --run-id fail_r2 \
+    --request "$RUN_REQ" --expect-status pass --expect-qa 7/7
+expect_contains "recovered journal records failure" "$(cat "$RUNROOT/fail_r2/journal.jsonl")" '"event":"run_failed"'
+expect_contains "recovered journal records resume" "$(cat "$RUNROOT/fail_r2/journal.jsonl")" '"event":"run_resumed"'
+
+echo "== Staged run: invalid candidate artifacts =="
+
+expect_rc "invalid candidate JSON" 1 env GF5_MOCK_INVALID_STAGE=architect \
+    "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id invalid_json "$RUN_REQ"
+expect_last_stderr "invalid candidate JSON error" "invalid artifact JSON"
+expect_check_run "invalid JSON run journal consistent" --dir "$RUNROOT" --run-id invalid_json \
+    --request "$RUN_REQ" --expect-completed 1 --expect-status failed
+
+expect_rc "candidate missing payload" 1 env GF5_MOCK_MISSING_PAYLOAD_STAGE=architect \
+    "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id missing_payload "$RUN_REQ"
+expect_last_stderr "missing payload error" "artifact payload must be an object"
+
+expect_rc "candidate oversized" 1 env GF5_MOCK_OVERSIZE_STAGE=architect \
+    "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id oversize_stage "$RUN_REQ"
+expect_last_stderr "oversized candidate error" "exceeds"
+
+echo "== Staged run: tamper fail-closed =="
+
+TAMPER="$TMPDIR_GF5/tamper"
+for t in summary digest request provider malformed qa_status; do
+    mkdir -p "$TAMPER/$t"
+    cp -r "$RUNROOT/ok1" "$TAMPER/$t/"
+done
+python3 - "$TAMPER" <<'PY'
+import json
+import pathlib
+import sys
+
+base = pathlib.Path(sys.argv[1])
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+path = base / "summary/ok1/stage-02-architect.json"
+data = load(path)
+data["summary"] = "tampered summary"
+save(path, data)
+
+path = base / "digest/ok1/stage-02-architect.json"
+text = path.read_text(encoding="utf-8")
+path.write_text(text.replace('"output_digest": "0x', '"output_digest": "0x0', 1), encoding="utf-8")
+
+path = base / "request/ok1/manifest.json"
+data = load(path)
+data["request"] = "tampered request"
+save(path, data)
+
+path = base / "provider/ok1/manifest.json"
+data = load(path)
+data["provider"] = "llama"
+save(path, data)
+
+(base / "malformed/ok1/manifest.json").write_text('{"schema_version": 1,', encoding="utf-8")
+
+path = base / "qa_status/ok1/stage-05-qa_specialist.json"
+data = load(path)
+data["status"] = "fail" if data["status"] == "pass" else "pass"
+save(path, data)
+PY
+
+expect_rc "tampered stage summary rejected" 1 "$BIN" run --provider mock --run-dir "$TAMPER/summary" --run-id ok1 --resume "$RUN_REQ"
+expect_last_stderr "tampered summary error" "artifact output_digest mismatch"
+expect_rc "tampered stage digest rejected" 1 "$BIN" run --provider mock --run-dir "$TAMPER/digest" --run-id ok1 --resume "$RUN_REQ"
+expect_last_stderr "tampered digest error" "artifact output_digest is malformed"
+expect_rc "tampered manifest request rejected" 1 "$BIN" run --provider mock --run-dir "$TAMPER/request" --run-id ok1 --resume "$RUN_REQ"
+expect_last_stderr "tampered request error" "manifest request_digest mismatch"
+expect_rc "tampered manifest provider rejected" 1 "$BIN" run --provider mock --run-dir "$TAMPER/provider" --run-id ok1 --resume "$RUN_REQ"
+expect_last_stderr "tampered provider error" "resume provider mock does not match manifest llama"
+expect_rc "malformed manifest rejected" 1 "$BIN" run --provider mock --run-dir "$TAMPER/malformed" --run-id ok1 --resume "$RUN_REQ"
+expect_last_stderr "malformed manifest error" "manifest is not valid JSON"
+expect_rc "tampered QA status rejected" 1 "$BIN" run --provider mock --run-dir "$TAMPER/qa_status" --run-id ok1 --resume "$RUN_REQ"
+expect_last_stderr "tampered QA status error" "artifact output_digest mismatch"
+expect_rc "resume with different request rejected" 1 "$BIN" run --provider mock --run-dir "$RUNROOT" --run-id ok1 --resume "different request"
+expect_last_stderr "different request error" "resume request does not match persisted manifest request"
+expect_rc "resume with different provider rejected" 1 "$BIN" run --provider llama --run-dir "$RUNROOT" --run-id ok1 --resume "$RUN_REQ"
+expect_last_stderr "different provider error" "resume provider llama does not match manifest mock"
+
 echo "== Common Lisp (SBCL + SB-ALIEN) =="
 
 if "${LISP[@]}" selftest | grep -q "selftest(lisp): all checks passed"; then
@@ -185,6 +361,38 @@ for prompt in "hello" "GammaFold 5"; do
     "${LISP[@]}" pipeline "$prompt" >"$TMPDIR_GF5/l_pipe_$slug.txt"
     expect_diff "C vs Lisp pipeline [$prompt]" "$TMPDIR_GF5/c_pipe_$slug.txt" "$TMPDIR_GF5/l_pipe_$slug.txt"
 done
+
+# C vs Lisp staged run differential: same FFI entry point, same artifacts.
+DIFFROOT="$TMPDIR_GF5/run_diff"
+"$BIN" run --provider mock --run-dir "$DIFFROOT/c" --run-id diff1 "$RUN_REQ" >"$TMPDIR_GF5/c_run.txt"
+"${LISP[@]}" run --provider mock --run-dir "$DIFFROOT/l" --run-id diff1 "$RUN_REQ" >"$TMPDIR_GF5/l_run.txt"
+expect_diff "C vs Lisp run report" "$TMPDIR_GF5/c_run.txt" "$TMPDIR_GF5/l_run.txt"
+for f in "$DIFFROOT/c/diff1"/*; do
+    name="$(basename "$f")"
+    sed -E 's/"updated_at": [0-9]+/"updated_at": 0/' "$f" >"$TMPDIR_GF5/c_norm_$name"
+    sed -E 's/"updated_at": [0-9]+/"updated_at": 0/' "$DIFFROOT/l/diff1/$name" >"$TMPDIR_GF5/l_norm_$name"
+    expect_diff "C vs Lisp run file $name" "$TMPDIR_GF5/c_norm_$name" "$TMPDIR_GF5/l_norm_$name"
+done
+
+echo "== HTTP client (nonblocking connect, timeouts, limits) =="
+if python3 tests/http_tests.py >"$TMPDIR_GF5/http.txt" 2>&1; then
+    pass "http client tests ($(grep -o '[0-9]* checks passed' "$TMPDIR_GF5/http.txt" | tail -n 1))"
+else
+    fail "http client tests"
+    cat "$TMPDIR_GF5/http.txt" >&2
+fi
+
+echo "== JSON parser fuzz =="
+if [ -x "$PWD/build/fuzz_json" ]; then
+    if "$PWD/build/fuzz_json" >"$TMPDIR_GF5/fuzz.txt" 2>&1; then
+        pass "JSON fuzz ($(tail -n 1 "$TMPDIR_GF5/fuzz.txt"))"
+    else
+        fail "JSON fuzz"
+        cat "$TMPDIR_GF5/fuzz.txt" >&2
+    fi
+else
+    fail "JSON fuzz binary missing (run make fuzz)"
+fi
 
 echo "== Lean 4 =="
 if [ -f lean/TeamAI.lean ]; then

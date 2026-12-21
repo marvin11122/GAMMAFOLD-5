@@ -4,7 +4,7 @@
 
 **A deterministic team-AI core written in x86-64 assembly, C, Common Lisp and Lean 4 — no JavaScript, no runtime, no npm.**
 
-GammaFold 5 is the native reimplementation of the `TEAM-AI` / VibeCode agent orchestration core (originally a TypeScript React app). The registry, system prompts, deterministic routing hash, 5-stage team pipeline and llama.cpp bridge are all implemented natively and verified across languages.
+GammaFold 5 is the native reimplementation of the `TEAM-AI` / VibeCode agent orchestration core (originally a TypeScript React app). The registry, system prompts, deterministic routing hash, 5-stage team pipeline, staged orchestrator (digest chain, run journal, resume, deterministic QA) and llama.cpp bridge are all implemented natively and verified across languages.
 
 > F# was evaluated and **not included**: this machine has no `dotnet` / `fsharpc` / `fsi` toolchain. The four-language stack here is fully built, tested and machine-checked.
 
@@ -18,10 +18,16 @@ GammaFold 5 is the native reimplementation of the `TEAM-AI` / VibeCode agent orc
 |---|---|---|
 | x86-64 assembly | NASM 2.16.03 | `gf5_fnv1a64`, `gf5_mix64` assembled as PIC ELF64 |
 | C core + CLI + HTTP client | GCC 14.2, `-Wall -Wextra -Werror` | compiled, selftest passes |
+| C staged orchestrator | GCC 14.2, strict JSON parser | 5-stage run, journal, resume, deterministic QA |
 | Common Lisp orchestrator | SBCL 2.5.2, `SB-ALIEN` → `libgammafold.so` | selftest passes, byte-identical to C |
 | Lean 4 formal core | Lean 4.37.1 | kernel-checked, `native_decide` vectors pass |
-| Cross-language suite | `tests/run_tests.sh` | **47 / 47 checks pass** |
+| Cross-language suite | `tests/run_tests.sh` | **119 / 119 checks pass** |
+| JSON parser fuzz | `tests/fuzz_json.c` | **2414 checks pass**, ASAN/UBSAN clean |
+| HTTP client tests | `tests/http_tests.py` | **17 checks pass** |
+| ASAN/UBSAN run smoke | orchestrator + CLI | clean (run, resume, QA rejection) |
 | Live llama.cpp bridge | `llama.cpp` at `http://127.0.0.1:8080` | **smoke test passed** (`gemma4-beast`) |
+
+GitHub Actions (`.github/workflows/ci.yml`) is configured for the native build, but hosted runs cannot start: the account is locked due to a billing issue. The local results in this table are the evidence; a red GitHub check is not a build failure.
 
 The live test used the model reported by the running server: `gemma4-beast` (Gemma 4, ~7.5B, `n_ctx = 43776`), exposed on port `8080`.
 
@@ -32,7 +38,7 @@ The live test used the model reported by the running server: `gemma4-beast` (Gem
 The old TypeScript service had four agents (`Architect`, `Gamma Artist`, `Engineer`, `Zen Master`), a five-role "GammaFold 5" team prompt, and deterministic-ish model selection. This repo takes that design and rebuilds the core in serious languages:
 
 - **x86-64 ASM** — the hot routing hash (`FNV-1a 64` + SplitMix64 finalizer), zero dependencies, System V ABI.
-- **C** — the single source of truth for the agent registry, prompt text, JSON serialisation, and a raw POSIX-socket client for llama.cpp (no libcurl).
+- **C** — the single source of truth for the agent registry, prompt text, JSON parsing/serialisation, the staged orchestrator (digest chain, manifest, journal, deterministic QA, resume), and a raw POSIX-socket client for llama.cpp (no libcurl).
 - **Common Lisp (SBCL)** — an independent orchestrator that `dlopen`s `libgammafold.so` via `SB-ALIEN`, rebuilds every prompt in Lisp, runs the 5-stage pipeline, and talks to llama.cpp directly.
 - **Lean 4** — a machine-checked model of the agents, stages, ownership mapping, routing modulus, and the exact hash constants, including cross-language test vectors.
 
@@ -45,6 +51,8 @@ asm/mix64.asm              x86-64 NASM: gf5_fnv1a64, gf5_mix64
 c/team_ai.h                C API + FFI surface
 c/team_ai.c                registry, prompts, routing, JSON formatting
 c/gf5_http.c               raw-socket llama.cpp chat client + JSON decoder
+c/gf5_json.c               strict recursive-descent JSON parser + canonical writer
+c/gf5_orchestrator.c       5-stage runner, digests, manifest, journal, QA, resume
 c/gf5_cli.c                `gammafold5` CLI + selftest
 lisp/orchestrator.lisp     SBCL orchestrator (SB-ALIEN FFI + raw HTTP)
 lean/TeamAI.lean           Lean 4 formal model + proofs + hash examples
@@ -53,7 +61,10 @@ assets/architecture.svg    architecture diagram (hand-authored SVG)
 scripts/llm_smoke.sh       live llama.cpp smoke test (C + Lisp clients)
 scripts/render_hero.py     pure-Pillow poster generator
 tests/run_tests.sh         cross-language verification suite
-Makefile                   build / test / llm-smoke / clean
+tests/fuzz_json.c          deterministic JSON parser conformance/fuzz harness
+tests/http_tests.py        local HTTP timeout/chunked/limit tests
+tests/check_run.py         independent Python reference model of the digest chain
+Makefile                   build / test / fuzz / llm-smoke / clean
 ```
 
 The build directory `build/` is git-ignored.
@@ -74,7 +85,9 @@ The build directory `build/` is git-ignored.
 
 ```bash
 make            # build build/gammafold5 + build/libgammafold.so + asm object
-make test       # build all, compile Lean, run 47 cross-language checks
+make test       # build all, compile Lean, run fuzz + 119 cross-language checks
+make fuzz       # JSON parser conformance + mutation fuzz
+make fuzz-asan  # JSON fuzz harness under ASAN/UBSAN
 make lean       # just type-check lean/TeamAI.lean
 make llm-smoke  # live test against llama.cpp on 127.0.0.1:8080
 make clean
@@ -83,8 +96,10 @@ make clean
 `make test` output ends with:
 
 ```text
-RESULT: all 47 checks passed
+RESULT: all 119 checks passed
 ```
+
+The 119 shell checks embed deeper sub-suites: the independent Python digest-chain checker (~700 assertions across runs), 17 HTTP client checks and the 2414-check JSON fuzz run.
 
 ---
 
@@ -100,6 +115,7 @@ RESULT: all 47 checks passed
 ./build/gammafold5 pipeline <prompt...>
 ./build/gammafold5 request [--team] [--verbose] <agent-id> <provider> <model> <prompt...>
 ./build/gammafold5 ask [options] <prompt...>
+./build/gammafold5 run [options] <request...>
 ./build/gammafold5 selftest
 ```
 
@@ -173,6 +189,71 @@ The test suite diffs C vs Lisp for lists, stages, version, four hash vectors, ro
 
 ---
 
+## Staged native orchestration (`run`)
+
+`gammafold5 run` replaces the single team-prompt call with five explicit, observable stage invocations. Every stage emits a validated JSON artifact; nothing advances on unvalidated model text.
+
+```bash
+./build/gammafold5 run --provider mock --run-dir runs --run-id demo1 \
+  "build a tiny landing page"
+
+./build/gammafold5 run --provider mock --run-dir runs --run-id demo1 --resume \
+  "build a tiny landing page"
+
+./build/gammafold5 run --provider llama --url http://127.0.0.1:8080 \
+  --model gemma4-beast --max-tokens 2048 --temperature 0.2 --retries 1 \
+  "build a tiny landing page"
+```
+
+Options: `--provider mock|llama`, `--run-dir DIR` (default `runs`, or `GF5_RUN_DIR`), `--run-id ID` (default `run-<hash>`), `--resume`, `--retries 0..8`, `--url`, `--model`, `--max-tokens`, `--temperature`, `--verbose`, `--`.
+
+A successful mock run prints:
+
+```text
+1/5 product_owner owner=architect status=ok input_digest=0x... output_digest=0x...
+2/5 architect owner=architect status=ok input_digest=0x... output_digest=0x...
+3/5 designer owner=designer status=ok input_digest=0x... output_digest=0x...
+4/5 developer owner=engineer status=ok input_digest=0x... output_digest=0x...
+5/5 qa_specialist owner=minimalist status=pass input_digest=0x... output_digest=0x...
+run_status=pass qa_checks=7/7
+```
+
+Persisted run directory (`<run-dir>/<run-id>/`):
+
+```text
+manifest.json                      run id, immutable request, request digest,
+                                   provider, status, completed stages, last digest
+journal.jsonl                      append-only events: run_started, stage_validated,
+                                   run_failed, run_resumed, run_finished
+stage-01-product_owner.json        validated artifact envelope
+stage-02-architect.json
+stage-03-designer.json
+stage-04-developer.json
+stage-05-qa_specialist.json
+```
+
+Envelope keys are exactly `schema_version`, `run_id`, `stage_id`, `status`, `summary`, `payload`, `warnings`, `input_digest`, `output_digest`. Candidate model output must not supply digests; the orchestrator computes them. The input digest binds run id, stage id, the immutable request and the previous stage's output digest (`root` for stage 1); the output digest binds the canonical payload, summary, status, warnings and the input digest. Writes are atomic (temp file + `fsync` + rename), and the journal is append-only.
+
+Deterministic QA runs outside the model over the developer payload with seven checks: `payload_object`, `files_present`, `file_entries_valid`, `paths_safe`, `duplicates_absent`, `index_html_present`, `size_within_limit`. Verdict precedence: structural problems → `needs_revision`; unsafe path or oversized content → `fail`; all seven → `pass`. A rejection can never be reported as `pass`.
+
+`--resume` re-validates every persisted artifact (envelope, recomputed digest chain, QA recomputation), skips those stages, and continues at the first missing stage. It fails closed on a tampered artifact, digest, request, provider, manifest or journal, and it recovers a run that failed mid-pipeline.
+
+Test-only mock fault injection (no effect on the `llama` provider):
+
+| Variable | Values | Effect |
+|---|---|---|
+| `GF5_MOCK_QA_REJECT` | `missing_index`, `empty_files`, `unsafe_path`, `empty_content`, `oversize` | developer payload shapes that deterministic QA rejects |
+| `GF5_MOCK_FAIL_STAGE` | stage id, `all`, `*` | retryable provider timeout |
+| `GF5_MOCK_INVALID_STAGE` | stage id, `all`, `*` | malformed candidate JSON |
+| `GF5_MOCK_MISSING_PAYLOAD_STAGE` | stage id, `all`, `*` | envelope without payload |
+| `GF5_MOCK_OVERSIZE_STAGE` | stage id, `all`, `*` | candidate beyond the artifact byte limit |
+| `GF5_RUN_DIR` | directory | default run directory |
+
+Live status: `make llm-smoke` passes against the local `gemma4-beast` server (C + Lisp clients). A full live five-stage run was also attempted: stage 1 produced a validated artifact, but the stage 2 candidate was rejected (truncated/invalid JSON, and once a missing `warnings` array) because the small model does not reliably emit the strict envelope. The orchestrator fails closed instead of accepting raw model text. The deterministic `mock` provider is the end-to-end evidence for the staged workflow.
+
+
+---
+
 ## llama.cpp bridge (`http://127.0.0.1:8080`)
 
 `c/gf5_http.c` implements a dependency-free HTTP/1.1 client over POSIX sockets:
@@ -181,6 +262,8 @@ The test suite diffs C vs Lisp for lists, stages, version, four hash vectors, ro
 - default model: `gemma4-beast` (override: `GF5_LLM_MODEL` or `--model`)
 - endpoint: `POST /v1/chat/completions`
 - `stream: false`
+- nonblocking `connect`/`send`/`recv` driven by `poll`, with a bounded connect timeout and one overall transfer deadline
+- bounded response headers and body; chunked decoding requires the terminating `0\r\n\r\n`
 - raw JSON available with `--raw`
 - content is extracted from `choices[0].message.content` and JSON-unescaped (including `\uXXXX` + surrogate pairs) into UTF-8
 - no libcurl, no TLS, no external runtime
@@ -236,7 +319,8 @@ Environment variables:
 |---|---|---|
 | `GF5_LLM_URL` | `http://127.0.0.1:8080` | llama.cpp base URL |
 | `GF5_LLM_MODEL` | `gemma4-beast` | model id sent in the request |
-| `GF5_LLM_TIMEOUT` | `300` | receive timeout in seconds (clamped to 3600) |
+| `GF5_LLM_TIMEOUT` | `300` | overall send/receive deadline in seconds (clamped to 3600) |
+| `GF5_LLM_CONNECT_TIMEOUT_MS` | `10000` | nonblocking connect timeout in ms (clamped 100..600000) |
 | `GF5_LIBRARY` | `../build/libgammafold.so` | shared library path for Lisp orchestrator |
 
 ---
@@ -262,7 +346,19 @@ example : routePrompt "hello" = 3
 example : routePrompt "GammaFold 5" = 2
 ```
 
-The hash functions in Lean use the exact same constants as `asm/mix64.asm`, so the assembly hash, C output, Lisp output and Lean proofs are tied together by shared test vectors.
+Phase 2 adds a reference model for the staged orchestrator:
+
+- `ArtifactStatus` (`ok`, `pass`, `needsRevision`, `fail`) and `isFinal`;
+- `pathSafe` mirroring the C path check, with concrete vectors
+  (`index.html` safe, `../evil.js` / `/etc/passwd` / `a//b` / `a/./b` / `a:b` unsafe);
+- `QaChecks` + `qaVerdict` with the same precedence as C
+  (`qaVerdict_pass_iff`, `qaVerdict_is_final`, `missing_index_needs_revision`,
+  `unsafe_path_fails`, `oversize_fails`, `empty_files_needs_revision`);
+- a structural digest-chain model `ChainValidFrom` where each stage's input
+  digest binds the previous output digest (`chain_adjacent`);
+- `manifestAccepts`: the manifest may only carry the final QA verdict.
+
+The hash functions in Lean use the exact same constants as `asm/mix64.asm`, so the assembly hash, C output, Lisp output and Lean proofs are tied together by shared test vectors. `tests/check_run.py` independently re-implements the digest chain in Python and cross-checks every persisted artifact, manifest and journal event.
 
 ---
 

@@ -69,3 +69,45 @@ Define a narrow provider interface around request/response transport. Keep model
 - v1.1b: add typed artifact schemas and mock provider.
 - v1.1c: implement sequential five-call runner and deterministic QA.
 - v1.1d: add run journal, cancellation, retry budgets and resume.
+
+## Implementation status (Phase 2)
+
+Implemented in `c/gf5_orchestrator.c`, `c/gf5_json.c` and `lisp/orchestrator.lisp`:
+
+- **Strict JSON.** Recursive-descent parser and canonical writer with depth,
+  node and input limits; UTF-8 validation; surrogate pairing; duplicate-key
+  rejection; number grammar. Fuzzed by `tests/fuzz_json.c` (2414 checks,
+  ASAN/UBSAN clean).
+- **Artifact envelope.** Exactly the nine contract keys. Candidate model output
+  must not contain digests; stored artifacts must carry digests that validate.
+  Payload must be an object, warnings an array of bounded strings.
+- **Digest chain.** `input_digest` = H("gf5-input-v1", run_id, stage_id,
+  request, prior digest or `root`); `output_digest` = H(canonical artifact
+  fields including `input_digest`, excluding `output_digest`), with
+  H = gf5_mix64(gf5_fnv1a64). `tests/check_run.py` re-implements the chain in
+  Python and verifies every persisted artifact independently.
+- **Deterministic QA.** Seven checks (`payload_object`, `files_present`,
+  `file_entries_valid`, `paths_safe`, `duplicates_absent`,
+  `index_html_present`, `size_within_limit`). Precedence: structural problems →
+  `needs_revision`; unsafe path or oversize → `fail`; all seven → `pass`.
+  The QA stage payload is recomputed from the stored developer artifact on
+  resume and must match canonically.
+- **Persistence and recovery.** `<run-dir>/<run-id>/manifest.json`,
+  `journal.jsonl` and `stage-NN-<stage_id>.json`; atomic temp+rename writes;
+  append-only journal (`run_started`, `stage_validated`, `run_failed`,
+  `run_resumed`, `run_finished`). Resume re-validates the envelope, digest
+  chain, QA recomputation, manifest request/provider/status and skips validated
+  stages. Tampering with an artifact, digest, request, provider, manifest or
+  journal fails closed.
+- **Providers.** `mock` is deterministic and offline; `llama` uses the native
+  HTTP client with stage-specific prompts. Retries are bounded (0..8) and only
+  apply to retryable provider errors.
+- **Nonblocking HTTP.** `O_NONBLOCK` connect with `poll` and
+  `GF5_LLM_CONNECT_TIMEOUT_MS` (default 10000, 100..600000), shared send/receive
+  deadline `GF5_LLM_TIMEOUT`, bounded headers/body, terminating chunk required.
+
+Acceptance tests 1–7 are covered by `tests/run_tests.sh` (119 shell checks,
+including the Python reference checker, 17 HTTP checks and the JSON fuzz run);
+Lean reference invariants live in `lean/TeamAI.lean`. GitHub-hosted CI cannot
+start because the account is locked due to a billing issue; local runs are the
+evidence.
